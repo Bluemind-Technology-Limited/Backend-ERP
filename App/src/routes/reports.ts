@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { requireAuth } from "../middleware/auth.js";
-import { requirePermission } from "../middleware/rbac.js";
+import { requirePermission, requireRole } from "../middleware/rbac.js";
 import { prisma } from "../lib/db.js";
 import { getStock } from "../lib/ledger.js";
 import * as auditReportService from "../services/auditReportService.js";
@@ -62,7 +62,12 @@ router.get("/production-efficiency", requirePermission("reports", "read"), async
 /**
  * GET /reports/inventory-valuation — on-hand stock × latest purchase cost per material.
  */
-router.get("/inventory-valuation", requirePermission("reports", "read"), async (req: Request, res: Response) => {
+router.get(
+  "/inventory-valuation",
+  // Unit costs are finance-sensitive: shop-floor roles only get efficiency.
+  requireRole("SUPER_ADMIN", "EXECUTIVE_ADMIN", "PRODUCTION_MANAGER"),
+  requirePermission("reports", "read"),
+  async (req: Request, res: Response) => {
   try {
     const stock = await getStock(prisma);
     const materialIds = [...new Set(stock.map((s) => s.materialId))];

@@ -93,7 +93,13 @@ export const machineService = {
           where,
           skip,
           take,
-          orderBy: { createdAt: "desc" },
+          orderBy: { code: "asc" },
+          include: {
+            category: { select: { id: true, name: true, code: true } },
+            department: { select: { id: true, name: true, code: true } },
+            location: { select: { id: true, name: true, code: true } },
+            targets: { orderBy: { effectiveFrom: "desc" }, take: 1 },
+          },
         }),
         prisma.machine.count({ where }),
       ]);
@@ -114,6 +120,12 @@ export const machineService = {
     try {
       const machine = await prisma.machine.findUnique({
         where: { id: machineId },
+        include: {
+          category: { select: { id: true, name: true, code: true } },
+          department: { select: { id: true, name: true, code: true } },
+          location: { select: { id: true, name: true, code: true } },
+          targets: { orderBy: { effectiveFrom: "desc" }, take: 1 },
+        },
       });
       console.log(`[machineService] getMachineById result:`, machine ? `Found machine ${machine.id}` : "Machine not found");
       return machine;

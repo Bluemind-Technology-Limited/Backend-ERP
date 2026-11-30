@@ -680,9 +680,22 @@ router.post("/boms", requirePermission("production", "create"), async (req: Requ
 // Machines & Shifts
 // ---------------------------------------------------------------------------
 
-router.get("/machines", requirePermission("production", "read"), async (_req: Request, res: Response) => {
+router.get("/machines", requirePermission("production", "read"), async (req: Request, res: Response) => {
   try {
-    const machines = await prisma.machine.findMany({ orderBy: { name: "asc" } });
+    const { department, category, usable } = req.query;
+    const where: any = {};
+    if (department) where.department = { code: String(department).toUpperCase() };
+    if (category) where.category = { code: String(category).toUpperCase() };
+    if (usable === "true") where.status = { in: ["ACTIVE", "IDLE"] };
+
+    const machines = await prisma.machine.findMany({
+      where,
+      orderBy: { name: "asc" },
+      include: {
+        category: { select: { code: true, name: true } },
+        department: { select: { code: true, name: true } },
+      },
+    });
     res.json({ machines });
   } catch (error) {
     console.error("GET /production/machines error:", error);

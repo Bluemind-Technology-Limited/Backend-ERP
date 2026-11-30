@@ -149,33 +149,30 @@ const MATRIX: Record<UserRole, Record<(typeof MODULES)[number], Matrix>> = {
 
 async function main() {
   for (const role of Object.keys(MATRIX) as UserRole[]) {
-    // Skip roles that don't exist in database yet (will be added after migration)
-    if (!["OPERATOR", "TECHNICIAN"].includes(role)) {
-      for (const module of MODULES) {
-        const perms = MATRIX[role][module];
-        await prisma.rolePermission.upsert({
-          where: { role_module: { role, module } },
-          update: {
-            canCreate: perms.create ?? false,
-            canRead: perms.read ?? false,
-            canUpdate: perms.update ?? false,
-            canDelete: perms.delete ?? false,
-            canApprove: perms.approve ?? false,
-          },
-          create: {
-            role,
-            module,
-            canCreate: perms.create ?? false,
-            canRead: perms.read ?? false,
-            canUpdate: perms.update ?? false,
-            canDelete: perms.delete ?? false,
-            canApprove: perms.approve ?? false,
-          },
-        });
-      }
+    for (const module of MODULES) {
+      const perms = MATRIX[role][module];
+      await prisma.rolePermission.upsert({
+        where: { role_module: { role, module } },
+        update: {
+          canCreate: perms.create ?? false,
+          canRead: perms.read ?? false,
+          canUpdate: perms.update ?? false,
+          canDelete: perms.delete ?? false,
+          canApprove: perms.approve ?? false,
+        },
+        create: {
+          role,
+          module,
+          canCreate: perms.create ?? false,
+          canRead: perms.read ?? false,
+          canUpdate: perms.update ?? false,
+          canDelete: perms.delete ?? false,
+          canApprove: perms.approve ?? false,
+        },
+      });
     }
   }
-  console.log("RBAC matrix seeded (existing roles). New roles OPERATOR & TECHNICIAN pending migration deployment.");
+  console.log("RBAC matrix seeded for all roles.");
 }
 
 main()

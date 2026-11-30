@@ -760,12 +760,34 @@ model Machine {
   commissionings   Commissioning[]
   performances     Performance[]
   staffAssignments StaffAssignment[]
+  targets          MachineTarget[]
+  stageRecords     ProductionStageRecord[]
 
   @@index([status])
   @@index([categoryId])
   @@index([departmentId])
   @@index([locationId])
   @@map("machines")
+}
+
+/// Dated performance targets for a machine (output per shift, waste and accuracy
+/// caps). The newest row effective on a given date is the one that applies, so
+/// historical performance/incentive figures do not change when a target is edited.
+model MachineTarget {
+  id                String   @id @default(uuid())
+  machineId         String   @map("machine_id")
+  outputTarget      Decimal  @map("output_target") @db.Decimal(15, 4)
+  unit              String
+  wasteCapPct       Decimal  @default(0) @map("waste_cap_pct") @db.Decimal(6, 2)
+  accuracyTargetPct Decimal  @default(0) @map("accuracy_target_pct") @db.Decimal(6, 2)
+  effectiveFrom     DateTime @default(now()) @map("effective_from")
+  note              String?
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  machine Machine @relation(fields: [machineId], references: [id], onDelete: Cascade)
+
+  @@index([machineId, effectiveFrom])
+  @@map("machine_targets")
 }
 
 model Shift {
@@ -1078,6 +1100,7 @@ model ProductionStageRecord {
 
   productionPlan ProductionPlan             @relation(fields: [productionPlanId], references: [id], onDelete: Cascade)
   planItem       ProductionPlanItem         @relation(fields: [planItemId], references: [id], onDelete: Cascade)
+  machine        Machine?                   @relation(fields: [machineId], references: [id], onDelete: SetNull)
   batchLot       BatchLot?                  @relation("stage_batch", fields: [batchLotId], references: [id])
   remainders     ProductionStageRemainder[]
   grindingInputs ProductionGrindingInput[]

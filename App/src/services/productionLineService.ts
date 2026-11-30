@@ -652,6 +652,7 @@ export interface DailyRecordDay {
       achieved: number;
       unit: string;
       value: number;
+      machine: string | null;
     }>;
     materials: Array<{
       materialId: string;
@@ -708,6 +709,7 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
       where: { productionDate: { gte: from, lte: to } },
       include: {
         productionPlan: { select: { id: true, planNumber: true } },
+        machine: { select: { name: true, code: true } },
         planItem: {
           select: {
             targetQuantity: true,
@@ -799,6 +801,9 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
       achieved,
       unit: record.unitOfMeasure,
       value,
+      machine: record.machine
+        ? `${record.machine.name}${record.machine.code ? ` (${record.machine.code})` : ''}`
+        : null,
     });
 
     if (record.stage === 'FINISHING') {
@@ -1086,6 +1091,25 @@ export async function submitGrindingRecord(data: {
   }
   if (item.productionPlan.status !== 'IN_PROGRESS') {
     throw new Error('Ingredients must be released to grinding before this order can be processed');
+  }
+
+  // Grinding must be attributed to a real, usable grinding machine so the machine
+  // register is actually exercised by production (and future performance reports).
+  if (!data.machineId) {
+    throw new Error('Select the grinding machine for this record');
+  }
+  const machine = await prisma.machine.findUnique({
+    where: { id: data.machineId },
+    include: { category: { select: { code: true, name: true } } },
+  });
+  if (!machine) throw new Error('Grinding machine not found');
+  if (machine.category?.code !== 'GRINDING_MACHINE') {
+    throw new Error(`${machine.name} is not a grinding machine`);
+  }
+  if (machine.status === 'UNDER_MAINTENANCE' || machine.status === 'OUT_OF_SERVICE') {
+    throw new Error(
+      `${machine.name} is ${machine.status.replace(/_/g, ' ').toLowerCase()} and cannot be used`
+    );
   }
 
   const input = Number(data.inputQuantity);
