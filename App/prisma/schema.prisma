@@ -225,6 +225,7 @@ model User {
   fullName     String   @map("full_name")
   role         UserRole
   phoneNumber  String?  @map("phone_number")
+  avatarUrl    String?  @map("avatar_url")
   isActive     Boolean  @default(true) @map("is_active")
   hasSeenTour  Boolean  @default(false) @map("has_seen_tour")
   createdAt    DateTime @default(now()) @map("created_at")
@@ -639,9 +640,10 @@ model GoodsReceiptItem {
   unitOfMeasure String  @map("unit_of_measure")
   unitCost      Decimal @default(0) @map("unit_cost") @db.Decimal(15, 4)
 
-  grn      GoodsReceipt @relation(fields: [grnId], references: [id], onDelete: Cascade)
-  material Material     @relation(fields: [materialId], references: [id])
-  batchLot BatchLot     @relation(fields: [batchLotId], references: [id])
+  grn                   GoodsReceipt          @relation(fields: [grnId], references: [id], onDelete: Cascade)
+  material              Material              @relation(fields: [materialId], references: [id])
+  batchLot              BatchLot              @relation(fields: [batchLotId], references: [id])
+  quantityAdjustments   QuantityAdjustment[]  @relation("qty_adj_grn_item")
 
   @@map("goods_receipt_items")
 }
@@ -1419,13 +1421,20 @@ model QualityCheckAttachment {
   @@map("quality_check_attachments")
 }
 
-/// QC-proposed change to a consignment ingredient's quantity, approved by the
-/// Head of QC. Approval makes the new quantity authoritative and posts only the
+/// QC-proposed change to a received quantity. Raised either from a consignment
+/// ingredient (manual proposal) or from a QA inspection's received-quantity edit.
+/// Head of QC approval makes the new quantity authoritative and posts only the
 /// delta not already reflected in the inventory ledger.
 model QuantityAdjustment {
   id                     String                   @id @default(uuid())
-  consignmentId          String                   @map("consignment_id")
-  consignmentItemId      String                   @map("consignment_item_id")
+  /// MANUAL (consignment item proposal) | INSPECTION (QA received-qty edit)
+  source                 String                   @default("MANUAL")
+  consignmentId          String?                  @map("consignment_id")
+  consignmentItemId      String?                  @map("consignment_item_id")
+  /// Set when the correction originates from a QA inspection.
+  inspectionId           String?                  @map("inspection_id")
+  /// The GRN line whose received quantity is being corrected.
+  grnItemId              String?                  @map("grn_item_id")
   materialId             String                   @map("material_id")
   oldQuantity            Decimal                  @map("old_quantity") @db.Decimal(15, 4)
   newQuantity            Decimal                  @map("new_quantity") @db.Decimal(15, 4)
@@ -1443,14 +1452,18 @@ model QuantityAdjustment {
   createdAt              DateTime                 @default(now()) @map("created_at")
   updatedAt              DateTime                 @updatedAt @map("updated_at")
 
-  consignment     Consignment     @relation(fields: [consignmentId], references: [id], onDelete: Cascade)
-  consignmentItem ConsignmentItem @relation(fields: [consignmentItemId], references: [id], onDelete: Cascade)
-  material        Material        @relation(fields: [materialId], references: [id])
-  requestedBy     User            @relation("qty_adj_requested", fields: [requestedById], references: [id])
-  approvedBy      User?           @relation("qty_adj_approved", fields: [approvedById], references: [id])
+  consignment     Consignment?      @relation(fields: [consignmentId], references: [id], onDelete: Cascade)
+  consignmentItem ConsignmentItem?  @relation(fields: [consignmentItemId], references: [id], onDelete: Cascade)
+  inspection      InspectionRecord? @relation("qty_adj_inspection", fields: [inspectionId], references: [id], onDelete: SetNull)
+  grnItem         GoodsReceiptItem? @relation("qty_adj_grn_item", fields: [grnItemId], references: [id], onDelete: SetNull)
+  material        Material          @relation(fields: [materialId], references: [id])
+  requestedBy     User              @relation("qty_adj_requested", fields: [requestedById], references: [id])
+  approvedBy      User?             @relation("qty_adj_approved", fields: [approvedById], references: [id])
 
   @@index([consignmentId])
   @@index([consignmentItemId])
+  @@index([inspectionId])
+  @@index([grnItemId])
   @@index([status])
   @@index([requestedById])
   @@map("quantity_adjustments")
@@ -1485,6 +1498,8 @@ model InspectionRecord {
   material  Material  @relation(fields: [materialId], references: [id])
   batchLot  BatchLot? @relation(fields: [batchLotId], references: [id])
   inspector User?     @relation(fields: [inspectedById], references: [id])
+
+  quantityAdjustments QuantityAdjustment[] @relation("qty_adj_inspection")
 
   @@map("inspection_records")
 }

@@ -416,7 +416,16 @@ export async function getPlanStationView(planId: string) {
   const existing = (plan as any).stationWorkOrders ?? [];
   const stationWorkOrders = existing.length < 3 ? await refreshStationWorkOrders(plan.id) : existing;
   const carryover = await computeCarryoverByBom(plan.items.map((i) => i.bomId));
-  return serializePlan({ ...plan, stationWorkOrders }, carryover);
+  const view = serializePlan({ ...plan, stationWorkOrders }, carryover);
+
+  const availability = await getStockAvailability(
+    (view.aggregatedIngredients ?? []).map((agg: any) => agg.materialId as string)
+  );
+  for (const agg of view.aggregatedIngredients as any[]) {
+    agg.availableQuantity = Number((availability.get(agg.materialId) ?? 0).toFixed(4));
+  }
+
+  return view;
 }
 
 /**
@@ -425,8 +434,66 @@ export async function getPlanStationView(planId: string) {
  *  GRINDING  — in-progress plans with items not yet ground
  *  FINISHING — items ground but not yet finished
  */
+/**
+ * Stock actually on hand for a set of materials, in each material's own stock
+ * unit. Mirrors the release check: only positive per-warehouse balances count, so
+ * a negative bucket in one warehouse cannot silently cover a shortage in another.
+ */
+async function getStockAvailability(materialIds: string[]) {
+  const availability = new Map<string, number>();
+  if (materialIds.length === 0) return availability;
+
+  const norm = (value: unknown) =>
+    String(value ?? '')
+      .toUpperCase()
+      .replace(/\s+/g, '')
+      .trim();
+
+  const materials = await prisma.material.findMany({
+    where: { id: { in: materialIds } },
+    select: { id: true, unitOfMeasure: true },
+  });
+  const stockUnit = new Map(materials.map((material) => [material.id, material.unitOfMeasure]));
+
+  const balances = await prisma.inventoryTransaction.groupBy({
+    by: ['materialId', 'warehouseId', 'unitOfMeasure'],
+    where: { materialId: { in: materialIds } },
+    _sum: { quantity: true },
+  });
+
+  for (const row of balances) {
+    const unit = norm(stockUnit.get(row.materialId));
+    if (!unit || unit !== norm(row.unitOfMeasure)) continue;
+    const quantity = Number(row._sum.quantity ?? 0);
+    if (quantity <= 0) continue;
+    availability.set(row.materialId, (availability.get(row.materialId) ?? 0) + quantity);
+  }
+
+  return availability;
+}
+
 export async function getStationQueue(station: 'ISSUE' | 'GRINDING' | 'FINISHING') {
   const plans = await getProductionLinePlans();
+
+  if (station === 'ISSUE') {
+    // Let the Ingredients Station see what is actually on hand before releasing.
+    const materialIds = [
+      ...new Set(
+        plans.flatMap((plan: any) =>
+          (plan.aggregatedIngredients ?? []).map((agg: any) => agg.materialId as string)
+        )
+      ),
+    ];
+    const availability = await getStockAvailability(materialIds);
+    for (const plan of plans as any[]) {
+      for (const agg of plan.aggregatedIngredients ?? []) {
+        agg.availableQuantity = Number(
+          (availability.get(agg.materialId) ?? 0).toFixed(4)
+        );
+      }
+    }
+  }
+
   return plans.filter((plan) => {
     if (station === 'ISSUE') {
       // Released by production and not yet fully handed over: a partial release
@@ -692,6 +759,8 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
   const lotMap = new Map(remainderLots.map((l) => [l.id, l.batchNumber]));
 
   const days = new Map<string, DailyRecordDay>();
+  /** Plan items that recorded work on each day — completion is judged on these. */
+  const dayPlanItems = new Map<string, Set<string>>();
   const day = (date: Date) => {
     const key = dayKey(date);
     let entry = days.get(key);
@@ -710,9 +779,16 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
   for (const record of stageRecords) {
     const entry = day(new Date(record.productionDate));
     const product = record.planItem?.bom?.finishedSku?.name ?? record.planItem?.bom?.productName ?? '—';
-    const expected = Number(record.inputQuantity);
+    // "Expected" is the plan target; inputQuantity is only what the operator
+    // submitted for this record (grinding defaults it to the outstanding qty),
+    // so using it here would always show achieved = expected.
+    const expected = Number(record.planItem?.targetQuantity ?? record.inputQuantity);
     const achieved = Number(record.achievedQuantity);
     const value = achieved * Number(record.unitCost ?? 0);
+
+    const planIds = dayPlanItems.get(entry.date) ?? new Set<string>();
+    planIds.add(record.planItemId);
+    dayPlanItems.set(entry.date, planIds);
 
     entry.achieved.lines.push({
       id: record.id,
@@ -819,10 +895,40 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
   }
 
   const result = [...days.values()].sort((a, b) => b.date.localeCompare(a.date));
+
+  // A day is only complete when nothing is carried forward AND every plan item
+  // touched that day has reached its finishing target. Cumulative finishing is
+  // read across all days because a plan may finish on a later day.
+  const involvedPlanItemIds = [...new Set(stageRecords.map((r) => r.planItemId))];
+  const [planItemTargets, finishingTotals] = involvedPlanItemIds.length
+    ? await Promise.all([
+        prisma.productionPlanItem.findMany({
+          where: { id: { in: involvedPlanItemIds } },
+          select: { id: true, targetQuantity: true },
+        }),
+        prisma.productionStageRecord.groupBy({
+          by: ['planItemId'],
+          where: { planItemId: { in: involvedPlanItemIds }, stage: 'FINISHING' },
+          _sum: { achievedQuantity: true },
+        }),
+      ])
+    : [[], []];
+
+  const targetMap = new Map(planItemTargets.map((item) => [item.id, Number(item.targetQuantity)]));
+  const finishedMap = new Map(
+    finishingTotals.map((row) => [row.planItemId, Number(row._sum.achievedQuantity ?? 0)])
+  );
+
   for (const entry of result) {
     entry.wip.quantity = entry.wip.lines.reduce((sum, l) => sum + l.quantity, 0);
     entry.wip.value = entry.wip.lines.reduce((sum, l) => sum + l.value, 0);
     if (entry.wip.quantity > 0) entry.complete = false;
+
+    for (const planItemId of dayPlanItems.get(entry.date) ?? []) {
+      const target = targetMap.get(planItemId) ?? 0;
+      const finished = finishedMap.get(planItemId) ?? 0;
+      if (target > 0 && finished < target - 0.0001) entry.complete = false;
+    }
   }
   return result;
 }

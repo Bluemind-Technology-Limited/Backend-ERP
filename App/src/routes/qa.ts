@@ -13,7 +13,7 @@ import {
 } from "../lib/r2.js";
 import { logActivity } from "../services/userActivityLogger.js";
 import { updateBatchLotSetNumber, type SetNumberEditResult } from "../lib/lotCode.js";
-import { recomputePurchaseOrderStatus } from "../services/purchaseOrderStatus.js";
+import * as quantityAdjustmentService from "../services/quantityAdjustmentService.js";
 import {
   applyFinishedBatchApproval,
   applyFinishedBatchRejection,
@@ -129,6 +129,14 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
       ])
     );
 
+    // Pending received-quantity corrections raised from these inspections.
+    const pendingCorrections = await quantityAdjustmentService.getPendingAdjustmentsForInspections(
+      inspections.map((i) => i.id)
+    );
+    const correctionMap = new Map(
+      pendingCorrections.map((adjustment) => [adjustment.inspectionId, adjustment])
+    );
+
     const rows = inspections.map((i) => {
       const grnItem =
         i.inspectionType === "GRN" && i.referenceId
@@ -138,6 +146,7 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
         ...i,
         receivedQuantity: grnItem?.quantity ?? null,
         receivedUnitOfMeasure: grnItem?.unitOfMeasure ?? null,
+        quantityCorrection: correctionMap.get(i.id) ?? null,
         referenceLabel:
           i.inspectionType === "GRN"
             ? grnMap.get(i.referenceId ?? "") ?? i.referenceId
@@ -153,88 +162,36 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
 });
 
 /**
- * QA-only received-quantity edit.
- * Updates the GRN line, posts the stock delta and keeps the PO balance/status in
- * step. Only PENDING GRN inspections reach this path.
+ * Raises a PENDING quantity correction from an inspection's received-qty edit.
+ * Nothing in stock moves until the Head of QC approves it.
  */
-async function applyQaQuantityEdit(
-  tx: any,
-  inspection: { id: string; inspectionType: string; referenceId: string | null; materialId: string; batchLotId: string | null },
+async function proposeQuantityCorrection(
+  inspection: { id: string; inspectionType: string; result: string },
   rawQuantity: unknown,
-  userId: string
+  userId: string,
+  reason?: string
 ) {
-  if (inspection.inspectionType !== "GRN") return;
-  if (rawQuantity === undefined || rawQuantity === null || String(rawQuantity).trim() === "") return;
+  if (inspection.inspectionType !== "GRN") return null;
+  if (rawQuantity === undefined || rawQuantity === null || String(rawQuantity).trim() === "") return null;
 
-  const quantity = Number(rawQuantity);
-  if (!Number.isFinite(quantity) || quantity <= 0) {
+  const newQuantity = Number(rawQuantity);
+  if (!Number.isFinite(newQuantity) || newQuantity <= 0) {
     throw new Error("Received quantity must be greater than zero");
   }
-  if (!inspection.referenceId) return;
 
-  const item = await tx.goodsReceiptItem.findFirst({
-    where: {
-      grnId: inspection.referenceId,
-      materialId: inspection.materialId,
-      ...(inspection.batchLotId ? { batchLotId: inspection.batchLotId } : {}),
-    },
-    select: { id: true, quantity: true, unitOfMeasure: true, batchLotId: true, materialId: true },
+  return quantityAdjustmentService.proposeInspectionQuantityAdjustment({
+    inspectionId: inspection.id,
+    newQuantity,
+    reason,
+    requestedById: userId,
   });
-  if (!item) throw new Error("GRN line not found for this inspection");
-
-  const delta = Number((quantity - Number(item.quantity)).toFixed(4));
-  if (Math.abs(delta) < 0.0001) return;
-
-  const movement = await tx.inventoryTransaction.findFirst({
-    where: {
-      referenceType: "GRN",
-      referenceId: inspection.referenceId,
-      batchLotId: item.batchLotId,
-    },
-    select: { warehouseId: true },
-  });
-  if (!movement?.warehouseId) {
-    throw new Error("Cannot adjust quantity: original receipt movement not found");
-  }
-
-  await tx.goodsReceiptItem.update({
-    where: { id: item.id },
-    data: { quantity },
-  });
-
-  await postLedgerEntry(tx, {
-    eventType: LedgerEventType.ADJUSTMENT,
-    materialId: item.materialId,
-    batchLotId: item.batchLotId,
-    warehouseId: movement.warehouseId,
-    quantity: delta,
-    unitOfMeasure: item.unitOfMeasure,
-    referenceType: "QA_QUANTITY_EDIT",
-    referenceId: inspection.id,
-    createdById: userId,
-    notes: `QA adjusted received quantity ${item.quantity} → ${quantity}`,
-  });
-
-  const receipt = await tx.goodsReceipt.findUnique({
-    where: { id: inspection.referenceId },
-    select: { poId: true },
-  });
-  if (receipt?.poId) {
-    const poItem = await tx.purchaseOrderItem.findFirst({
-      where: { poId: receipt.poId, materialId: item.materialId },
-      select: { id: true, receivedQty: true },
-    });
-    if (poItem) {
-      await tx.purchaseOrderItem.update({
-        where: { id: poItem.id },
-        data: {
-          receivedQty: Math.max(0, Number(poItem.receivedQty) + delta),
-        },
-      });
-    }
-    await recomputePurchaseOrderStatus(tx, receipt.poId);
-  }
 }
+
+/**
+ * Received-quantity edits are no longer applied here. They become PENDING
+ * quantity adjustments raised from the inspection and applied only when the
+ * Head of QC approves them (Quantity Approvals).
+ */
 router.post("/inspections/:id/release", requirePermission("qa", "approve"), async (req: Request, res: Response) => {
   try {
     const { notes, setNumber, quantity } = req.body;
@@ -247,14 +204,15 @@ router.post("/inspections/:id/release", requirePermission("qa", "approve"), asyn
       return res.status(400).json({ error: "Only PENDING inspections can be released" });
     }
 
+    // A changed received quantity is a proposal, not an immediate edit.
+    const pendingCorrection = await proposeQuantityCorrection(inspection, quantity, req.user!.id);
+
     const { updated, codeChange } = await prisma.$transaction(async (tx) => {
       const isFinishedBatch = inspection.inspectionType === "FINISHED_BATCH";
       const codeChange =
         inspection.batchLot
           ? await updateBatchLotSetNumber(tx, inspection.batchLot.id, setNumber)
           : null;
-
-      await applyQaQuantityEdit(tx, inspection, quantity, req.user!.id);
 
       let updated;
       if (isFinishedBatch && inspection.batchLot) {
@@ -307,6 +265,7 @@ router.post("/inspections/:id/release", requirePermission("qa", "approve"), asyn
       inspection: updated,
       lotCode: codeChange?.lotCode ?? inspection.batchLot?.lotCode ?? null,
       setNumber: codeChange?.setNumber ?? inspection.batchLot?.setNumber ?? null,
+      quantityCorrection: pendingCorrection,
       message: `Lot ${codeChange?.lotCode ?? inspection.batchLot?.lotCode ?? inspection.batchLot?.batchNumber ?? ""} released to stock`,
     });
   } catch (error: any) {
@@ -389,6 +348,11 @@ router.post("/inspections/:id/reject", requirePermission("qa", "approve"), async
         }
       }
 
+      // A rejected inspection voids any correction raised from it.
+      await tx.quantityAdjustment.deleteMany({
+        where: { inspectionId: inspection.id, status: "PENDING" },
+      });
+
       // If this is a GRN inspection and it's FAILED, mark the GRN as REJECTED
       if (inspection.inspectionType === "GRN" && inspection.referenceId) {
         await tx.goodsReceipt.update({
@@ -455,19 +419,6 @@ router.patch(
             ? await updateBatchLotSetNumber(tx, inspection.batchLotId, setNumber)
             : null;
 
-        await applyQaQuantityEdit(
-          tx,
-          {
-            id: inspection.id,
-            inspectionType: inspection.inspectionType,
-            referenceId: inspection.referenceId,
-            materialId: inspection.materialId,
-            batchLotId: inspection.batchLotId,
-          },
-          quantity,
-          req.user!.id
-        );
-
         if (codeChange?.lotCode && inspection.batchLotId) {
           await tx.productionStageRecord.updateMany({
             where: { batchLotId: inspection.batchLotId },
@@ -487,12 +438,21 @@ router.patch(
         return { updated, codeChange };
       });
 
+      // A changed received quantity becomes a proposal for Head of QC approval.
+      const pendingCorrection = await proposeQuantityCorrection(
+        inspection,
+        quantity,
+        req.user!.id,
+        typeof notes === "string" ? notes.trim() || undefined : undefined
+      );
+
       await logSetNumberChange(req.user!.id, codeChange);
 
       res.json({
         inspection: updated,
         lotCode: codeChange?.lotCode ?? null,
         setNumber: codeChange?.setNumber ?? null,
+        quantityCorrection: pendingCorrection,
       });
     } catch (error: any) {
       const message = error?.message || "Database error";

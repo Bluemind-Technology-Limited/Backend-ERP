@@ -551,6 +551,33 @@ export async function getApprovalVelocityMetrics(days: number = 30) {
     },
   });
 
+  // Average time from creation/receipt to approval (requisitions + GRNs).
+  const [approvedReqs, approvedGrns] = await Promise.all([
+    prisma.requisition.findMany({
+      where: { approvedAt: { gte: sinceDate } },
+      select: { createdAt: true, approvedAt: true },
+    }),
+    prisma.goodsReceipt.findMany({
+      where: { approvedAt: { gte: sinceDate } },
+      select: { createdAt: true, receivedAt: true, approvedAt: true },
+    }),
+  ]);
+
+  const approvalDurations = [
+    ...approvedReqs.map(
+      (r) => (r.approvedAt!.getTime() - r.createdAt.getTime()) / 3_600_000
+    ),
+    ...approvedGrns.map(
+      (g) => (g.approvedAt!.getTime() - (g.receivedAt ?? g.createdAt).getTime()) / 3_600_000
+    ),
+  ].filter((hours) => Number.isFinite(hours) && hours >= 0);
+
+  const averageApprovalTime = approvalDurations.length
+    ? Number(
+        (approvalDurations.reduce((sum, h) => sum + h, 0) / approvalDurations.length).toFixed(1)
+      )
+    : 0;
+
   const totalApprovals = requisitionsApproved + grnsApproved;
   const totalRejections = requisitionsRejected + grnsRejected;
   const total = totalApprovals + totalRejections;
@@ -559,7 +586,7 @@ export async function getApprovalVelocityMetrics(days: number = 30) {
     totalApprovals,
     totalRejections,
     approvalRate: total > 0 ? (totalApprovals / total) * 100 : 0,
-    averageApprovalTime: 0, // TODO: calculate from timestamps
+    averageApprovalTime,
     entityCounts: {
       requisitions: requisitionsApproved + requisitionsRejected,
       goodsReceipts: grnsApproved + grnsRejected,
@@ -574,41 +601,69 @@ export async function getProductionMetrics(days: number = 30) {
   const sinceDate = new Date();
   sinceDate.setDate(sinceDate.getDate() - days);
 
-  const orders = await prisma.productionOrder.findMany({
-    where: { actualStart: { gte: sinceDate } },
-    select: {
-      actualStart: true,
-      actualEnd: true,
-      status: true,
-    },
-  });
+  // Production runs through plans (grinding + production stations), not the
+  // legacy ProductionOrder table, so metrics are derived from plans and the
+  // finishing stage records.
+  const [plans, finishingAgg] = await Promise.all([
+    prisma.productionPlan.findMany({
+      where: { startedAt: { gte: sinceDate } },
+      select: {
+        status: true,
+        startedAt: true,
+        completedAt: true,
+        items: { select: { targetQuantity: true, actualYield: true } },
+      },
+    }),
+    prisma.productionStageRecord.aggregate({
+      where: { productionDate: { gte: sinceDate }, stage: 'FINISHING' },
+      _sum: { achievedQuantity: true, rejectedQuantity: true },
+    }),
+  ]);
 
   let completed = 0;
   let inProgress = 0;
   let cancelled = 0;
   let totalLeadTime = 0;
+  let finishedQty = 0;
+  let targetQty = 0;
 
-  for (const order of orders) {
-    if (order.status === 'COMPLETED' && order.actualEnd) {
+  for (const plan of plans) {
+    if (plan.status === 'COMPLETED') {
       completed++;
-      const leadTime = order.actualEnd.getTime() - order.actualStart!.getTime();
-      totalLeadTime += leadTime;
-    } else if (order.status === 'PROCESSING') {
+      if (plan.startedAt && plan.completedAt) {
+        totalLeadTime += plan.completedAt.getTime() - plan.startedAt.getTime();
+      }
+      for (const item of plan.items) {
+        const target = Number(item.targetQuantity);
+        if (target <= 0) continue;
+        targetQty += target;
+        finishedQty += Number(item.actualYield ?? 0);
+      }
+    } else if (plan.status === 'IN_PROGRESS') {
       inProgress++;
-    } else if (order.status === 'WASTED') {
+    } else if (plan.status === 'CANCELLED') {
       cancelled++;
     }
   }
 
-  const avgLeadTime = completed > 0 ? Math.round(totalLeadTime / completed / 1000 / 60 / 60) : 0; // in hours
+  const decided = completed + inProgress + cancelled;
+  const avgLeadTime = completed > 0 ? Math.round(totalLeadTime / completed / 3_600_000) : 0;
+
+  // Yield = finished quantity against the planned target for completed plans.
+  const averageYield = targetQty > 0 ? (finishedQty / targetQty) * 100 : 0;
+
+  // Waste = rejected finished goods against everything the finishing stage made.
+  const produced = Number(finishingAgg._sum.achievedQuantity ?? 0);
+  const rejected = Number(finishingAgg._sum.rejectedQuantity ?? 0);
+  const averageWaste = produced + rejected > 0 ? (rejected / (produced + rejected)) * 100 : 0;
 
   return {
     totalCompleted: completed,
     totalInProgress: inProgress,
     totalCancelled: cancelled,
-    completionRate: orders.length > 0 ? (completed / orders.length) * 100 : 0,
+    completionRate: decided > 0 ? (completed / decided) * 100 : 0,
     averageLeadTime: avgLeadTime,
-    averageYield: 95.5, // TODO: calculate from actual yield data
-    averageWaste: 2.3, // TODO: calculate from actual waste data
+    averageYield: Number(averageYield.toFixed(1)),
+    averageWaste: Number(averageWaste.toFixed(2)),
   };
 }

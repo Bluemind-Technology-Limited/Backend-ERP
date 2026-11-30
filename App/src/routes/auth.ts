@@ -201,6 +201,7 @@ router.get("/profile", requireAuth, async (req: Request, res: Response) => {
         fullName: true,
         role: true,
         phoneNumber: true,
+        avatarUrl: true,
         isActive: true,
         hasSeenTour: true,
         createdAt: true,
@@ -220,7 +221,7 @@ router.get("/profile", requireAuth, async (req: Request, res: Response) => {
  */
 router.patch("/profile", requireAuth, async (req: Request, res: Response) => {
   try {
-    const { fullName, phoneNumber, hasSeenTour } = req.body ?? {};
+    const { fullName, phoneNumber, avatarUrl, hasSeenTour } = req.body ?? {};
 
     if (fullName !== undefined) {
       if (typeof fullName !== "string" || !fullName.trim()) {
@@ -244,6 +245,7 @@ router.patch("/profile", requireAuth, async (req: Request, res: Response) => {
       data: {
         ...(fullName !== undefined ? { fullName: fullName.trim() } : {}),
         ...(phoneNumber !== undefined ? { phoneNumber: phoneNumber?.trim() || null } : {}),
+        ...(avatarUrl !== undefined ? { avatarUrl: typeof avatarUrl === "string" && avatarUrl.trim() ? avatarUrl.trim() : null } : {}),
         ...(hasSeenTour !== undefined ? { hasSeenTour } : {}),
       },
       select: {
@@ -253,6 +255,7 @@ router.patch("/profile", requireAuth, async (req: Request, res: Response) => {
         fullName: true,
         role: true,
         phoneNumber: true,
+        avatarUrl: true,
         isActive: true,
         hasSeenTour: true,
         createdAt: true,

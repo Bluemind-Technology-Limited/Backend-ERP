@@ -11,6 +11,7 @@ import { prisma } from '../lib/db.js';
 import { LedgerEventType } from '@prisma/client';
 import { postLedgerEntry } from '../lib/ledger.js';
 import { logActivity } from './userActivityLogger.js';
+import { recomputePurchaseOrderStatus } from './purchaseOrderStatus.js';
 
 // Adjustments are only meaningful before the consignment is signed off.
 const EDITABLE_CONSIGNMENT_STATUSES = [
@@ -171,6 +172,172 @@ export async function proposeQuantityAdjustment(data: {
 }
 
 // ============================================================================
+// PROPOSE FROM A QA INSPECTION
+// The received-quantity edit inside an inspection is the proposal. Nothing moves
+// in stock until the Head of QC approves it in the Quantity Approvals queue.
+// ============================================================================
+
+export async function proposeInspectionQuantityAdjustment(data: {
+  inspectionId: string;
+  newQuantity: number | string;
+  reason?: string;
+  reasonCode?: string;
+  requestedById: string;
+}) {
+  const inspection = await prisma.inspectionRecord.findUnique({
+    where: { id: data.inspectionId },
+    select: {
+      id: true,
+      inspectionType: true,
+      referenceId: true,
+      materialId: true,
+      batchLotId: true,
+      result: true,
+    },
+  });
+  if (!inspection) throw new QuantityAdjustmentError('Inspection not found', 404);
+  if (inspection.inspectionType !== 'GRN') {
+    throw new QuantityAdjustmentError('Received-quantity corrections only apply to GRN inspections');
+  }
+  if (inspection.result !== 'PENDING') {
+    throw new QuantityAdjustmentError(
+      'Quantity corrections can only be raised while the inspection is pending',
+      409
+    );
+  }
+  if (!inspection.referenceId) {
+    throw new QuantityAdjustmentError('This inspection is not linked to a goods receipt');
+  }
+
+  const receipt = await prisma.goodsReceipt.findUnique({
+    where: { id: inspection.referenceId },
+    select: { id: true, number: true, consignmentId: true },
+  });
+  if (!receipt) throw new QuantityAdjustmentError('Goods receipt not found', 404);
+
+  const grnItem = await prisma.goodsReceiptItem.findFirst({
+    where: {
+      grnId: receipt.id,
+      materialId: inspection.materialId,
+      ...(inspection.batchLotId ? { batchLotId: inspection.batchLotId } : {}),
+    },
+    select: { id: true, quantity: true, unitOfMeasure: true, batchLotId: true },
+  });
+  if (!grnItem) throw new QuantityAdjustmentError('GRN line not found for this inspection', 404);
+
+  const newQuantity = Number(data.newQuantity);
+  const oldQuantity = Number(grnItem.quantity);
+  if (!Number.isFinite(newQuantity) || newQuantity <= 0) {
+    throw new QuantityAdjustmentError('Received quantity must be greater than zero');
+  }
+
+  const consignmentItem = receipt.consignmentId
+    ? await prisma.consignmentItem.findFirst({
+        where: { consignmentId: receipt.consignmentId, materialId: inspection.materialId },
+        select: { id: true, distributedQty: true },
+      })
+    : null;
+  if (consignmentItem && newQuantity < Number(consignmentItem.distributedQty)) {
+    throw new QuantityAdjustmentError(
+      `New quantity cannot be below the already distributed quantity (${consignmentItem.distributedQty})`
+    );
+  }
+
+  // Reverted to the received figure — drop any pending proposal for it.
+  if (Math.abs(newQuantity - oldQuantity) < 0.0001) {
+    await prisma.quantityAdjustment.deleteMany({
+      where: { inspectionId: inspection.id, status: 'PENDING' },
+    });
+    return null;
+  }
+
+  const existing = await prisma.quantityAdjustment.findFirst({
+    where: { inspectionId: inspection.id, status: 'PENDING' },
+    select: { id: true },
+  });
+
+  const material = await prisma.material.findUnique({
+    where: { id: inspection.materialId },
+    select: { name: true, sku: true },
+  });
+
+  // Repeated "Save changes" while pending simply updates the proposal.
+  if (existing) {
+    return prisma.quantityAdjustment.update({
+      where: { id: existing.id },
+      data: {
+        oldQuantity,
+        newQuantity,
+        difference: newQuantity - oldQuantity,
+        reason: data.reason ?? undefined,
+        reasonCode: data.reasonCode ?? undefined,
+        grnItemId: grnItem.id,
+        consignmentId: receipt.consignmentId ?? null,
+        consignmentItemId: consignmentItem?.id ?? null,
+      },
+      include: {
+        material: { select: { name: true, sku: true } },
+        requestedBy: { select: { fullName: true } },
+      },
+    });
+  }
+
+  const adjustment = await prisma.quantityAdjustment.create({
+    data: {
+      source: 'INSPECTION',
+      inspectionId: inspection.id,
+      grnItemId: grnItem.id,
+      consignmentId: receipt.consignmentId ?? null,
+      consignmentItemId: consignmentItem?.id ?? null,
+      materialId: inspection.materialId,
+      oldQuantity,
+      newQuantity,
+      difference: newQuantity - oldQuantity,
+      reasonCode: data.reasonCode ?? 'RECOUNT',
+      reason: data.reason,
+      requestedById: data.requestedById,
+    },
+    include: {
+      material: { select: { name: true, sku: true } },
+      requestedBy: { select: { fullName: true } },
+    },
+  });
+
+  await notifyRole('HEAD_OF_QC', {
+    title: `Quantity correction awaiting approval — ${material?.name ?? 'received item'}`,
+    body: `${receipt.number}: ${oldQuantity} → ${newQuantity} ${grnItem.unitOfMeasure} (from QA inspection)`,
+    referenceId: adjustment.id,
+  });
+
+  await logActivity({
+    userId: data.requestedById,
+    activityType: 'UPDATE',
+    module: 'qa',
+    description: `Quantity correction raised from inspection on ${receipt.number}: ${oldQuantity} → ${newQuantity}`,
+    entityType: 'QuantityAdjustment',
+    entityId: adjustment.id,
+  });
+
+  return adjustment;
+}
+
+/** Pending corrections for a set of inspections, keyed for the inspection list. */
+export async function getPendingAdjustmentsForInspections(inspectionIds: string[]) {
+  if (inspectionIds.length === 0) return [];
+  return prisma.quantityAdjustment.findMany({
+    where: { inspectionId: { in: inspectionIds }, status: 'PENDING' },
+    select: {
+      id: true,
+      inspectionId: true,
+      oldQuantity: true,
+      newQuantity: true,
+      reason: true,
+      requestedAt: true,
+    },
+  });
+}
+
+// ============================================================================
 // READ
 // ============================================================================
 
@@ -182,6 +349,8 @@ export async function getPendingAdjustments(limit = 100) {
       requestedBy: { select: { id: true, fullName: true, role: true } },
       consignment: { select: { id: true, consignmentNumber: true, status: true } },
       consignmentItem: { select: { id: true, distributedQty: true } },
+      inspection: { select: { id: true, referenceId: true } },
+      grnItem: { select: { id: true, grn: { select: { id: true, number: true } } } },
     },
     orderBy: { requestedAt: 'asc' },
     take: limit,
@@ -252,8 +421,19 @@ export async function approveQuantityAdjustment(adjustmentId: string, approvedBy
     const adjustment = await tx.quantityAdjustment.findUniqueOrThrow({
       where: { id: adjustmentId },
       include: {
-        consignmentItem: { include: { material: { select: { name: true } } } },
+        consignmentItem: true,
         consignment: { select: { id: true, consignmentNumber: true, warehouseId: true } },
+        grnItem: {
+          select: {
+            id: true,
+            grnId: true,
+            quantity: true,
+            unitOfMeasure: true,
+            materialId: true,
+            batchLotId: true,
+          },
+        },
+        material: { select: { name: true } },
       },
     });
 
@@ -273,47 +453,128 @@ export async function approveQuantityAdjustment(adjustmentId: string, approvedBy
     }
 
     const newQuantity = Number(adjustment.newQuantity);
-
-    // How much of this ingredient is already reflected in the inventory ledger?
-    const postedAgg = await tx.inventoryTransaction.aggregate({
-      where: { consignmentItemId: adjustment.consignmentItemId },
-      _sum: { quantity: true },
-    });
-    const alreadyPosted = Number(postedAgg._sum.quantity ?? 0);
-
-    // Make the new quantity authoritative on the ingredient.
-    await tx.consignmentItem.update({
-      where: { id: adjustment.consignmentItemId },
-      data: { quantity: newQuantity },
-    });
-
-    // Post only the difference. If nothing has reached stock yet, the normal
-    // receipt/distribution path will carry the new number, so we post nothing.
     let transactionId: string | null = null;
-    if (alreadyPosted !== 0) {
-      const delta = newQuantity - alreadyPosted;
-      if (delta !== 0) {
-        const priorPosting = await tx.inventoryTransaction.findFirst({
-          where: { consignmentItemId: adjustment.consignmentItemId, batchLotId: { not: null } },
-          select: { batchLotId: true },
-        });
+    let appliedDelta = 0;
+    let alreadyPosted = 0;
 
+    if (adjustment.grnItem) {
+      // Correction raised from a QA inspection: the GRN line is the authority.
+      const grnItem = adjustment.grnItem;
+      const current = Number(grnItem.quantity);
+      const delta = Number((newQuantity - current).toFixed(4));
+      alreadyPosted = current;
+
+      const movement = await tx.inventoryTransaction.findFirst({
+        where: { referenceType: 'GRN', referenceId: grnItem.grnId, batchLotId: grnItem.batchLotId },
+        select: { warehouseId: true },
+      });
+      const warehouseId = movement?.warehouseId ?? adjustment.consignment?.warehouseId ?? null;
+      if (!warehouseId) {
+        throw new QuantityAdjustmentError(
+          'Cannot apply the correction: original receipt movement not found',
+          409
+        );
+      }
+
+      if (delta !== 0) {
         const entry = await postLedgerEntry(tx, {
           eventType: LedgerEventType.ADJUSTMENT,
           materialId: adjustment.materialId,
-          batchLotId: priorPosting?.batchLotId ?? null,
-          warehouseId: adjustment.consignment.warehouseId,
+          batchLotId: grnItem.batchLotId,
+          warehouseId,
           consignmentItemId: adjustment.consignmentItemId,
           quantity: delta,
-          unitOfMeasure: adjustment.consignmentItem.unitOfMeasure,
+          unitOfMeasure: grnItem.unitOfMeasure,
           referenceType: 'QUANTITY_ADJUSTMENT',
           referenceId: adjustment.id,
           createdById: adjustment.requestedById,
           approvedById,
-          notes: `QC quantity adjustment approved (${adjustment.reasonCode ?? 'ADJUSTMENT'}): ${alreadyPosted} → ${newQuantity}`,
+          notes: `QA received-quantity correction approved: ${current} → ${newQuantity}`,
         });
         transactionId = entry.id;
+        appliedDelta = delta;
       }
+
+      await tx.goodsReceiptItem.update({
+        where: { id: grnItem.id },
+        data: { quantity: newQuantity },
+      });
+
+      // Keep the PO received balance and the consignment line in step.
+      const receipt = await tx.goodsReceipt.findUnique({
+        where: { id: grnItem.grnId },
+        select: { poId: true },
+      });
+      if (receipt?.poId) {
+        const poItem = await tx.purchaseOrderItem.findFirst({
+          where: { poId: receipt.poId, materialId: grnItem.materialId },
+          select: { id: true, receivedQty: true },
+        });
+        if (poItem) {
+          await tx.purchaseOrderItem.update({
+            where: { id: poItem.id },
+            data: { receivedQty: Math.max(0, Number(poItem.receivedQty) + delta) },
+          });
+        }
+        await recomputePurchaseOrderStatus(tx, receipt.poId);
+      }
+
+      if (adjustment.consignmentItemId && delta !== 0) {
+        await tx.consignmentItem.update({
+          where: { id: adjustment.consignmentItemId },
+          data: { receivedQty: { increment: delta } },
+        });
+      }
+    } else if (adjustment.consignmentItem) {
+      const item = adjustment.consignmentItem;
+
+      // How much of this ingredient is already reflected in the inventory ledger?
+      const postedAgg = await tx.inventoryTransaction.aggregate({
+        where: { consignmentItemId: item.id },
+        _sum: { quantity: true },
+      });
+      alreadyPosted = Number(postedAgg._sum.quantity ?? 0);
+
+      // Make the new quantity authoritative on the ingredient.
+      await tx.consignmentItem.update({
+        where: { id: item.id },
+        data: { quantity: newQuantity },
+      });
+
+      // Post only the difference. If nothing has reached stock yet, the normal
+      // receipt/distribution path will carry the new number, so we post nothing.
+      const warehouseId = adjustment.consignment?.warehouseId ?? null;
+      if (alreadyPosted !== 0 && warehouseId) {
+        const delta = newQuantity - alreadyPosted;
+        if (delta !== 0) {
+          const priorPosting = await tx.inventoryTransaction.findFirst({
+            where: { consignmentItemId: item.id, batchLotId: { not: null } },
+            select: { batchLotId: true },
+          });
+
+          const entry = await postLedgerEntry(tx, {
+            eventType: LedgerEventType.ADJUSTMENT,
+            materialId: adjustment.materialId,
+            batchLotId: priorPosting?.batchLotId ?? null,
+            warehouseId,
+            consignmentItemId: item.id,
+            quantity: delta,
+            unitOfMeasure: item.unitOfMeasure,
+            referenceType: 'QUANTITY_ADJUSTMENT',
+            referenceId: adjustment.id,
+            createdById: adjustment.requestedById,
+            approvedById,
+            notes: `QC quantity adjustment approved (${adjustment.reasonCode ?? 'ADJUSTMENT'}): ${alreadyPosted} → ${newQuantity}`,
+          });
+          transactionId = entry.id;
+          appliedDelta = delta;
+        }
+      }
+    } else {
+      throw new QuantityAdjustmentError(
+        'This adjustment is not linked to a consignment item or GRN line',
+        409
+      );
     }
 
     const updated = await tx.quantityAdjustment.update({
@@ -325,12 +586,14 @@ export async function approveQuantityAdjustment(adjustmentId: string, approvedBy
       },
     });
 
-    return { updated, alreadyPosted, appliedDelta: transactionId ? newQuantity - alreadyPosted : 0 };
+    return { updated, alreadyPosted, appliedDelta };
   });
+
+  const approvedReference = result.updated.consignment?.consignmentNumber ?? 'goods receipt';
 
   await notifyUser(existing.requestedById, {
     title: `Quantity change approved — ${result.updated.material.name}`,
-    body: `${result.updated.consignment.consignmentNumber}: new quantity ${Number(result.updated.newQuantity)} is now authoritative.`,
+    body: `${approvedReference}: new quantity ${Number(result.updated.newQuantity)} is now authoritative.`,
     referenceId: adjustmentId,
     notificationType: 'APPROVAL_DECISION',
   });
@@ -339,7 +602,7 @@ export async function approveQuantityAdjustment(adjustmentId: string, approvedBy
     userId: approvedById,
     activityType: 'APPROVE',
     module: 'qa',
-    description: `Quantity change approved for ${result.updated.material.name} on ${result.updated.consignment.consignmentNumber} (${result.updated.oldQuantity} → ${result.updated.newQuantity})`,
+    description: `Quantity change approved for ${result.updated.material.name} on ${approvedReference} (${result.updated.oldQuantity} → ${result.updated.newQuantity})`,
     entityType: 'QuantityAdjustment',
     entityId: adjustmentId,
   });
@@ -389,9 +652,11 @@ export async function rejectQuantityAdjustment(
     },
   });
 
+  const rejectedReference = updated.consignment?.consignmentNumber ?? 'goods receipt';
+
   await notifyUser(existing.requestedById, {
     title: `Quantity change rejected — ${updated.material.name}`,
-    body: `${updated.consignment.consignmentNumber}: ${rejectionReason.trim()}`,
+    body: `${rejectedReference}: ${rejectionReason.trim()}`,
     referenceId: adjustmentId,
     notificationType: 'APPROVAL_DECISION',
   });
@@ -400,7 +665,7 @@ export async function rejectQuantityAdjustment(
     userId: approvedById,
     activityType: 'REJECT',
     module: 'qa',
-    description: `Quantity change rejected for ${updated.material.name} on ${updated.consignment.consignmentNumber}: ${rejectionReason.trim()}`,
+    description: `Quantity change rejected for ${updated.material.name} on ${rejectedReference}: ${rejectionReason.trim()}`,
     entityType: 'QuantityAdjustment',
     entityId: adjustmentId,
   });
