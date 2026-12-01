@@ -62,6 +62,7 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
       where,
       include: {
         material: { select: { id: true, name: true, sku: true, unitOfMeasure: true } },
+        warehouse: { select: { id: true, name: true } },
         batchLot: {
           select: {
             id: true,
@@ -110,6 +111,7 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
               batchLotId: true,
               quantity: true,
               unitOfMeasure: true,
+              warehouse: { select: { id: true, name: true } },
             },
           })
         : Promise.resolve([]),
@@ -146,6 +148,7 @@ router.get("/inspections", requirePermission("qa", "read"), async (req: Request,
         ...i,
         receivedQuantity: grnItem?.quantity ?? null,
         receivedUnitOfMeasure: grnItem?.unitOfMeasure ?? null,
+        warehouse: i.warehouse ?? grnItem?.warehouse ?? null,
         quantityCorrection: correctionMap.get(i.id) ?? null,
         referenceLabel:
           i.inspectionType === "GRN"

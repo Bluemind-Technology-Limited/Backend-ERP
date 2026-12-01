@@ -348,6 +348,8 @@ model Warehouse {
   bins         WarehouseBin[]
   transactions InventoryTransaction[]
   consignments Consignment[]
+  goodsReceiptItems GoodsReceiptItem[]
+  inspectionRecords InspectionRecord[]
 
   @@map("warehouses")
 }
@@ -636,6 +638,7 @@ model GoodsReceiptItem {
   grnId         String  @map("grn_id")
   materialId    String  @map("material_id")
   batchLotId    String  @map("batch_lot_id")
+  warehouseId   String? @map("warehouse_id")
   quantity      Decimal @db.Decimal(15, 4)
   unitOfMeasure String  @map("unit_of_measure")
   unitCost      Decimal @default(0) @map("unit_cost") @db.Decimal(15, 4)
@@ -643,6 +646,7 @@ model GoodsReceiptItem {
   grn                   GoodsReceipt          @relation(fields: [grnId], references: [id], onDelete: Cascade)
   material              Material              @relation(fields: [materialId], references: [id])
   batchLot              BatchLot              @relation(fields: [batchLotId], references: [id])
+  warehouse             Warehouse?            @relation(fields: [warehouseId], references: [id])
   quantityAdjustments   QuantityAdjustment[]  @relation("qty_adj_grn_item")
 
   @@map("goods_receipt_items")
@@ -1501,6 +1505,7 @@ model InspectionRecord {
   inspectionType String           @map("inspection_type") // GRN | FINISHED_BATCH
   materialId     String           @map("material_id")
   batchLotId     String?          @map("batch_lot_id")
+  warehouseId    String?          @map("warehouse_id")
   referenceId    String?          @map("reference_id") // GRN or Production Order
   result         InspectionResult @default(PENDING)
   notes          String?
@@ -1520,6 +1525,7 @@ model InspectionRecord {
 
   material  Material  @relation(fields: [materialId], references: [id])
   batchLot  BatchLot? @relation(fields: [batchLotId], references: [id])
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id])
   inspector User?     @relation(fields: [inspectedById], references: [id])
 
   quantityAdjustments QuantityAdjustment[] @relation("qty_adj_inspection")

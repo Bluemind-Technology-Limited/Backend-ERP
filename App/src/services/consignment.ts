@@ -59,7 +59,14 @@ export async function createConsignment(data: {
   return prisma.$transaction(async (tx) => {
     const po = await tx.purchaseOrder.findUnique({
       where: { id: data.poId },
-      include: { items: { include: { material: true } } },
+      include: {
+        items: {
+          include: {
+            material: true,
+            supplier: { select: { id: true, name: true, vendorCode: true } },
+          },
+        },
+      },
     });
 
     if (!po) throw new Error('Purchase order not found');
@@ -160,6 +167,10 @@ export async function createConsignment(data: {
       const quantity = Number(item.quantity);
       lineIndex += 1;
 
+      // Each PO line can belong to a different supplier (LPOs are split per
+      // supplier), so the lot code follows the line's supplier.
+      const lineSupplier = poItem.supplier ?? supplier;
+
       // Lot code (SOP KIB/QCA/010). The officer may have supplied a set number;
       // otherwise the next one in sequence is used.
       const requestedSet = item.setNumber === undefined || item.setNumber === null || item.setNumber === ''
@@ -171,12 +182,12 @@ export async function createConsignment(data: {
       const setNumber =
         requestedSet ??
         (await nextSetNumber(tx, {
-          supplierId: data.supplierId,
+          supplierId: lineSupplier?.id ?? data.supplierId,
           materialId: material.id,
           yearCode,
         }));
       const lotCode = buildLotCode({
-        vendorCode: supplier.vendorCode,
+        vendorCode: lineSupplier?.vendorCode ?? null,
         ingredientCode: material.traceabilityCode,
         setNumber,
         yearCode,
@@ -198,11 +209,11 @@ export async function createConsignment(data: {
           origin: 'INBOUND',
           lotCode,
           setNumber,
-          vendorCode: supplier.vendorCode,
+          vendorCode: lineSupplier?.vendorCode ?? null,
           ingredientCode: material.traceabilityCode,
           yearCode,
           supplierBatchNumber: item.supplierBatchNumber ? String(item.supplierBatchNumber).trim() : null,
-          supplierId: data.supplierId,
+          supplierId: lineSupplier?.id ?? data.supplierId,
         },
       });
 
@@ -223,6 +234,7 @@ export async function createConsignment(data: {
           grnId: receipt.id,
           materialId: material.id,
           batchLotId: batchLot.id,
+          warehouseId: item.warehouseId || data.warehouseId,
           quantity,
           unitOfMeasure: material.unitOfMeasure,
           unitCost: Number(item.unitCost ?? poItem.unitCost),
@@ -250,6 +262,7 @@ export async function createConsignment(data: {
           inspectionType: 'GRN',
           materialId: material.id,
           batchLotId: batchLot.id,
+          warehouseId: item.warehouseId || data.warehouseId,
           referenceId: receipt.id,
           result: 'PENDING',
         },

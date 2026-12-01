@@ -36,13 +36,27 @@ router.get("/", requirePermission("procurement", "read"), async (req: Request, r
     const grns = await prisma.goodsReceipt.findMany({
       where: status ? { status: status as GoodsReceiptStatus } : {},
       include: {
-        po: { select: { id: true, number: true, status: true, supplier: { select: { name: true } } } },
+        po: {
+          select: {
+            id: true,
+            number: true,
+            status: true,
+            supplier: { select: { name: true } },
+            items: {
+              select: {
+                materialId: true,
+                supplier: { select: { name: true } },
+              },
+            },
+          },
+        },
         consignment: { select: { id: true, consignmentNumber: true } },
         supplier: { select: { id: true, name: true } },
         receivedBy: { select: { fullName: true, email: true } },
         items: {
           include: {
             material: { select: { name: true, sku: true } },
+            warehouse: { select: { id: true, name: true } },
             batchLot: {
               select: {
                 id: true,
@@ -499,6 +513,7 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
             grnId: receipt.id,
             materialId,
             batchLotId: batchLot.id,
+            warehouseId,
             quantity,
             unitOfMeasure: material.unitOfMeasure,
             unitCost: resolvedUnitCost,
@@ -527,6 +542,7 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
             inspectionType: "GRN",
             materialId,
             batchLotId: batchLot.id,
+            warehouseId,
             referenceId: receipt.id,
             result: "PENDING",
           },
@@ -614,7 +630,18 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
       where: { id: consignmentId },
       include: {
         po: { select: { id: true, number: true, status: true } },
-        items: { include: { material: true, poItem: { select: { id: true, unitCost: true } } } },
+        items: {
+          include: {
+            material: true,
+            poItem: {
+              select: {
+                id: true,
+                unitCost: true,
+                supplier: { select: { id: true, name: true, vendorCode: true } },
+              },
+            },
+          },
+        },
         supplier: { select: { id: true, name: true, vendorCode: true } },
       },
     });
@@ -682,8 +709,11 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
 
         const materialId = consignmentItem.material.id;
 
-        // Lot code (SOP KIB/QCA/010) — same rules as a PO-backed receipt.
-        const vendorCode = consignment.supplier?.vendorCode ?? null;
+        // Each consignment line can come from a different supplier (the PO's
+        // LPOs are split per supplier), so the lot code follows the PO line's
+        // supplier and only falls back to the consignment header.
+        const lineSupplier = consignmentItem.poItem?.supplier ?? consignment.supplier;
+        const vendorCode = lineSupplier?.vendorCode ?? null;
         const ingredientCode = consignmentItem.material.traceabilityCode ?? null;
 
         let resolvedSetNumber: number | null =
@@ -693,7 +723,7 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
         }
         if (resolvedSetNumber === null) {
           resolvedSetNumber = await nextSetNumber(tx, {
-            supplierId: consignment.supplierId ?? null,
+            supplierId: lineSupplier?.id ?? consignment.supplierId ?? null,
             materialId,
             yearCode,
           });
@@ -723,7 +753,7 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
             ingredientCode,
             yearCode,
             supplierBatchNumber: supplierBatchNumber ? String(supplierBatchNumber).trim() : null,
-            supplierId: consignment.supplierId ?? null,
+            supplierId: lineSupplier?.id ?? consignment.supplierId ?? null,
           },
         });
 
@@ -733,6 +763,7 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
             grnId: receipt.id,
             materialId,
             batchLotId: batchLot.id,
+            warehouseId,
             quantity,
             unitOfMeasure: consignmentItem.unitOfMeasure,
             unitCost: Number(consignmentItem.poItem?.unitCost ?? 0),
@@ -760,6 +791,7 @@ router.post("/consignment", requirePermission("procurement", "create"), async (r
             inspectionType: "GRN",
             materialId,
             batchLotId: batchLot.id,
+            warehouseId,
             referenceId: receipt.id,
             result: "PENDING",
           },
