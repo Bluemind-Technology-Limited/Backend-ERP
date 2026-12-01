@@ -277,6 +277,8 @@ type FeedRow = {
   detail: string;
   actor: string | null;
   amount: number | null;
+  /** Replaces the amount when there is no settled number yet (e.g. Pending). */
+  amountLabel?: string | null;
   timestamp: Date;
   referenceType: string | null;
   referenceId: string | null;
@@ -329,6 +331,14 @@ export async function getErpActivityReport(filters: {
       include: {
         material: { select: { name: true, sku: true } },
         batchLot: { select: { batchNumber: true } },
+        inspector: { select: { fullName: true } },
+        // The QA-edited quantity lives on the adjustment; it is only settled
+        // once the Head of QC approves it.
+        quantityAdjustments: {
+          select: { status: true, oldQuantity: true, newQuantity: true },
+          orderBy: { requestedAt: 'desc' },
+          take: 1,
+        },
       },
       orderBy: { createdAt: 'desc' },
       take,
@@ -349,17 +359,47 @@ export async function getErpActivityReport(filters: {
         receivedBy: { select: { fullName: true } },
         po: { select: { number: true } },
         consignment: { select: { consignmentNumber: true } },
+        items: { select: { quantity: true } },
       },
       orderBy: { receivedAt: 'desc' },
       take,
     }),
     prisma.consignment.findMany({
       where: { ...(range ? { createdAt: range } : {}) },
-      include: { supplier: { select: { name: true } } },
+      include: {
+        supplier: { select: { name: true } },
+        createdBy: { select: { fullName: true } },
+      },
       orderBy: { createdAt: 'desc' },
       take,
     }),
   ]);
+
+  // Inspections carry no quantity of their own — fall back to the GRN line they
+  // inspected, so the row always shows what was actually received. Stage records
+  // only store `recordedById`, so their actor names are resolved here.
+  const grnIds = [...new Set(inspections.map((i) => i.referenceId).filter(Boolean) as string[])];
+  const stageUserIds = [...new Set(stages.map((s) => s.recordedById).filter(Boolean) as string[])];
+
+  const [grnItems, stageUsers] = await Promise.all([
+    grnIds.length
+      ? prisma.goodsReceiptItem.findMany({
+          where: { grnId: { in: grnIds } },
+          select: { grnId: true, materialId: true, quantity: true },
+        })
+      : [],
+    stageUserIds.length
+      ? prisma.user.findMany({
+          where: { id: { in: stageUserIds } },
+          select: { id: true, fullName: true },
+        })
+      : [],
+  ]);
+
+  const grnLineQty = new Map(
+    grnItems.map((item) => [`${item.grnId}|${item.materialId}`, Number(item.quantity)])
+  );
+  const stageActor = new Map(stageUsers.map((user) => [user.id, user.fullName]));
 
   const feed: FeedRow[] = [
     ...txns.map((t) => ({
@@ -380,8 +420,9 @@ export async function getErpActivityReport(filters: {
       module: 'production',
       description: `${s.stage} · plan ${s.planItem?.productionPlan?.planNumber ?? ''}`.trim(),
       detail: `in ${Number(s.inputQuantity)} · out ${Number(s.achievedQuantity)} · remainder ${Number(s.remainderQuantity)}`,
-      actor: null,
+      actor: stageActor.get(s.recordedById) ?? null,
       amount: Number(s.achievedQuantity),
+      amountLabel: null,
       timestamp: s.recordedAt,
       referenceType: 'PRODUCTION_PLAN',
       referenceId: s.productionPlanId,
@@ -398,18 +439,44 @@ export async function getErpActivityReport(filters: {
       referenceType: 'CONSIGNMENT',
       referenceId: c.consignmentItem?.consignmentId ?? null,
     })),
-    ...inspections.map((i) => ({
-      id: i.id,
-      type: 'QA_INSPECTION',
-      module: 'qa',
-      description: `${i.inspectionType} · ${i.result} · ${i.material?.name ?? ''}`.trim(),
-      detail: `batch ${i.batchLot?.batchNumber ?? ''}`.trim(),
-      actor: null,
-      amount: null,
-      timestamp: i.inspectedAt ?? i.createdAt,
-      referenceType: i.inspectionType,
-      referenceId: i.referenceId,
-    })),
+    ...inspections.map((i) => {
+      const adjustment = i.quantityAdjustments[0] ?? null;
+      const inspectedQty = grnLineQty.get(`${i.referenceId ?? ''}|${i.materialId}`) ?? null;
+
+      // The amount is the quantity that actually stands: the approved edit once
+      // the Head of QC signs off, the original if the edit was rejected, and
+      // "Pending" while the correction is still waiting for approval.
+      let amount: number | null = inspectedQty;
+      let amountLabel: string | null = null;
+      if (adjustment) {
+        if (adjustment.status === 'PENDING') {
+          amount = null;
+          amountLabel = 'Pending';
+        } else if (adjustment.status === 'APPROVED') {
+          amount = Number(adjustment.newQuantity);
+        } else {
+          amount = Number(adjustment.oldQuantity);
+        }
+      }
+
+      const quantityNote = adjustment
+        ? `qty ${Number(adjustment.oldQuantity)} → ${Number(adjustment.newQuantity)}${adjustment.status === 'PENDING' ? ' (pending)' : ''}`
+        : null;
+
+      return {
+        id: i.id,
+        type: 'QA_INSPECTION',
+        module: 'qa',
+        description: `${i.inspectionType} · ${i.result} · ${i.material?.name ?? ''}`.trim(),
+        detail: [`batch ${i.batchLot?.batchNumber ?? ''}`.trim(), quantityNote].filter(Boolean).join(' · '),
+        actor: i.inspector?.fullName ?? null,
+        amount,
+        amountLabel,
+        timestamp: i.inspectedAt ?? i.createdAt,
+        referenceType: i.inspectionType,
+        referenceId: i.referenceId,
+      };
+    }),
     ...adjustments.map((a) => ({
       id: a.id,
       type: 'QUANTITY_ADJUSTMENT',
@@ -433,7 +500,8 @@ export async function getErpActivityReport(filters: {
           ? `Consignment ${g.consignment.consignmentNumber}`
           : '',
       actor: g.receivedBy?.fullName ?? null,
-      amount: null,
+      amount: g.items.reduce((sum, item) => sum + Number(item.quantity), 0) || null,
+      amountLabel: null,
       timestamp: g.receivedAt,
       referenceType: 'GRN',
       referenceId: g.id,
@@ -444,8 +512,9 @@ export async function getErpActivityReport(filters: {
       module: 'procurement',
       description: `Consignment ${c.consignmentNumber} · ${c.status}`,
       detail: c.supplier?.name ?? '',
-      actor: null,
+      actor: c.createdBy?.fullName ?? null,
       amount: null,
+      amountLabel: null,
       timestamp: c.createdAt,
       referenceType: 'CONSIGNMENT',
       referenceId: c.id,
