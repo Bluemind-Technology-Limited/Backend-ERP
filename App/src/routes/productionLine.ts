@@ -9,6 +9,12 @@ router.use(requireAuth);
 
 function sendError(res: Response, error: any, fallback: string) {
   const message = error?.message || fallback;
+  // Business rules carry their own status; honour it before pattern matching so
+  // a rule is never downgraded to a 500 (which the client shows generically).
+  const statusCode = Number(error?.statusCode ?? error?.status);
+  if (Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 600) {
+    return res.status(statusCode).json({ error: message });
+  }
   if (/not found/i.test(message)) return res.status(404).json({ error: message });
   if (/already used|already exists/i.test(message)) {
     return res.status(409).json({ error: message });
