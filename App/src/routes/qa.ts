@@ -197,7 +197,7 @@ async function proposeQuantityCorrection(
  */
 router.post("/inspections/:id/release", requirePermission("qa", "approve"), async (req: Request, res: Response) => {
   try {
-    const { notes, setNumber, quantity } = req.body;
+    const { notes, setNumber, quantity, correctionNote } = req.body;
     const inspection = await prisma.inspectionRecord.findUnique({
       where: { id: req.params.id },
       include: { batchLot: true },
@@ -208,7 +208,18 @@ router.post("/inspections/:id/release", requirePermission("qa", "approve"), asyn
     }
 
     // A changed received quantity is a proposal, not an immediate edit.
-    const pendingCorrection = await proposeQuantityCorrection(inspection, quantity, req.user!.id);
+    const correctionReason =
+      typeof correctionNote === "string" && correctionNote.trim()
+        ? correctionNote.trim()
+        : typeof notes === "string"
+          ? notes.trim() || undefined
+          : undefined;
+    const pendingCorrection = await proposeQuantityCorrection(
+      inspection,
+      quantity,
+      req.user!.id,
+      correctionReason
+    );
 
     const { updated, codeChange } = await prisma.$transaction(async (tx) => {
       const isFinishedBatch = inspection.inspectionType === "FINISHED_BATCH";
@@ -402,9 +413,12 @@ router.patch(
   requirePermission("qa", "update"),
   async (req: Request, res: Response) => {
     try {
-      const { notes, setNumber, quantity } = req.body ?? {};
+      const { notes, setNumber, quantity, correctionNote } = req.body ?? {};
       if (notes !== undefined && notes !== null && typeof notes !== "string") {
         return res.status(400).json({ error: "notes must be text" });
+      }
+      if (correctionNote !== undefined && correctionNote !== null && typeof correctionNote !== "string") {
+        return res.status(400).json({ error: "correctionNote must be text" });
       }
 
       const inspection = await prisma.inspectionRecord.findUnique({
@@ -442,11 +456,17 @@ router.patch(
       });
 
       // A changed received quantity becomes a proposal for Head of QC approval.
+      const correctionReason =
+        typeof correctionNote === "string" && correctionNote.trim()
+          ? correctionNote.trim()
+          : typeof notes === "string"
+            ? notes.trim() || undefined
+            : undefined;
       const pendingCorrection = await proposeQuantityCorrection(
         inspection,
         quantity,
         req.user!.id,
-        typeof notes === "string" ? notes.trim() || undefined : undefined
+        correctionReason
       );
 
       await logSetNumberChange(req.user!.id, codeChange);
