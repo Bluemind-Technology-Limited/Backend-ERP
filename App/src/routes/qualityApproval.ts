@@ -694,6 +694,27 @@ router.get(
 );
 
 /**
+ * GET /quality/quantity-adjustments/history
+ * Decided corrections (approved / rejected) for the history panel.
+ */
+router.get(
+  "/quantity-adjustments/history",
+  requirePermission("qa", "read"),
+  async (req: Request, res: Response) => {
+    try {
+      const { limit = 100 } = req.query;
+      const adjustments = await quantityAdjustmentService.getAdjustmentHistory(
+        parseInt(limit as string) || 100
+      );
+      res.json({ adjustments });
+    } catch (error: any) {
+      console.error("GET /quality/quantity-adjustments/history error:", error);
+      sendError(res, error, "Failed to load quantity approval history");
+    }
+  }
+);
+
+/**
  * POST /quality/quantity-adjustments/:id/approve
  * Only the Head of QC (or Super Admin) may approve. Applies the new quantity
  * and posts only the delta not already in the ledger.

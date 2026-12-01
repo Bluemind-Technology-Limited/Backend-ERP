@@ -357,6 +357,25 @@ export async function getPendingAdjustments(limit = 100) {
   });
 }
 
+/**
+ * Decided corrections, newest decision first — the approval history panel.
+ */
+export async function getAdjustmentHistory(limit = 100) {
+  return prisma.quantityAdjustment.findMany({
+    where: { status: { in: ['APPROVED', 'REJECTED'] } },
+    include: {
+      material: { select: { id: true, name: true, sku: true, unitOfMeasure: true } },
+      requestedBy: { select: { id: true, fullName: true, role: true } },
+      approvedBy: { select: { id: true, fullName: true } },
+      consignment: { select: { id: true, consignmentNumber: true, status: true } },
+      inspection: { select: { id: true, referenceId: true } },
+      grnItem: { select: { id: true, grn: { select: { id: true, number: true } } } },
+    },
+    orderBy: [{ decidedAt: 'desc' }, { requestedAt: 'desc' }],
+    take: limit,
+  });
+}
+
 export async function getConsignmentAdjustments(consignmentId: string) {
   return prisma.quantityAdjustment.findMany({
     where: { consignmentId },
