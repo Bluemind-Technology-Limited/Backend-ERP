@@ -611,7 +611,13 @@ export async function getProductionMetrics(days: number = 30) {
         status: true,
         startedAt: true,
         completedAt: true,
-        items: { select: { targetQuantity: true, actualYield: true } },
+        items: {
+          select: {
+            targetQuantity: true,
+            actualYield: true,
+            bom: { select: { expectedYield: true } },
+          },
+        },
       },
     }),
     prisma.productionStageRecord.aggregate({
@@ -634,7 +640,8 @@ export async function getProductionMetrics(days: number = 30) {
         totalLeadTime += plan.completedAt.getTime() - plan.startedAt.getTime();
       }
       for (const item of plan.items) {
-        const target = Number(item.targetQuantity);
+        // The item target is a batch count; expected output is batches × yield.
+        const target = Number(item.targetQuantity) * Number(item.bom?.expectedYield ?? 0);
         if (target <= 0) continue;
         targetQty += target;
         finishedQty += Number(item.actualYield ?? 0);

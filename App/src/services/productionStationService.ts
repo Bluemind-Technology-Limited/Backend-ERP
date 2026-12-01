@@ -44,6 +44,24 @@ function round(value: number): number {
   return Number(Number(value).toFixed(4));
 }
 
+/**
+ * Plan targets are batch counts; the formulation's yield converts them to the
+ * finished quantity a station is expected to produce. Kept local because this
+ * module deliberately does not import `productionPlan`.
+ */
+function expectedOutputFor(item: any): number {
+  const batches = Number(item?.targetQuantity ?? 0);
+  const yieldPerBatch = Number(item?.bom?.expectedYield ?? 0);
+  if (!Number.isFinite(batches) || !Number.isFinite(yieldPerBatch)) return 0;
+  return batches * yieldPerBatch;
+}
+
+/** The plan target itself — the number of batches to run. */
+function batchCountFor(item: any): number {
+  const batches = Number(item?.targetQuantity ?? 0);
+  return Number.isFinite(batches) ? batches : 0;
+}
+
 function sum(values: Array<number | string | null | undefined>): number {
   return round(values.reduce((total: number, value) => total + Number(value ?? 0), 0));
 }
@@ -132,7 +150,9 @@ async function loadPlanFlow(planId: string, db: any = prisma): Promise<PlanFlow>
     plan,
     expectedIngredients,
     issuedIngredients,
-    expectedOutput: sum(plan.items.map((i: any) => i.targetQuantity)),
+    // The plan target is a batch count; a batch's yield converts it to the
+    // finished quantity the stations compare against.
+    expectedOutput: sum(plan.items.map((i: any) => expectedOutputFor(i))),
     outputUnit,
     grindingInput: sum(grinding.map((r: any) => r.inputQuantity)),
     grindingOutput: sum(grinding.map((r: any) => r.achievedQuantity)),
@@ -431,6 +451,10 @@ export async function syncWorkInProgress(planId: string) {
     const input = sum(grinding.map((r: any) => r.inputQuantity));
     const output = sum(grinding.map((r: any) => r.achievedQuantity));
     const last = grinding[grinding.length - 1];
+    // Grinding is counted in batches: the plan target is the number of batches
+    // to run, and each record's achieved quantity is batches ground.
+    const plannedBatches = batchCountFor(item);
+    const expectedQuantity = plannedBatches > 0 ? plannedBatches : input;
     rows.push({
       key: `wip:${planId}:GRINDING:${item.id}`,
       productionPlanId: planId,
@@ -443,12 +467,12 @@ export async function syncWorkInProgress(planId: string) {
       materialId: item.bom?.finishedSku?.id ?? null,
       originStation: 'GRINDING',
       destinationStation: 'PRODUCTION',
-      expectedQuantity: input,
+      expectedQuantity,
       completedQuantity: output,
       transferredQuantity: 0,
-      remainingQuantity: Math.max(0, round(input - output)),
-      unitOfMeasure: last.unitOfMeasure ?? flow.outputUnit,
-      notes: 'Ground material awaiting production',
+      remainingQuantity: Math.max(0, round(expectedQuantity - output)),
+      unitOfMeasure: 'batch',
+      notes: 'Ground batches awaiting production',
     });
   }
 
@@ -457,7 +481,7 @@ export async function syncWorkInProgress(planId: string) {
     const finishing = (item.stageRecords ?? []).filter((r: any) => r.stage === 'FINISHING');
     if (finishing.length === 0) continue;
     const achieved = sum(finishing.map((r: any) => r.achievedQuantity));
-    const target = Number(item.targetQuantity ?? 0);
+    const target = expectedOutputFor(item);
     const last = finishing[finishing.length - 1];
     rows.push({
       key: `wip:${planId}:PRODUCTION:${item.id}`,
@@ -617,15 +641,67 @@ export async function getWorkInProgress(filters?: {
     }
   }
 
-  const entries = await prisma.workInProgress.findMany({
-    where,
-    include: {
-      productionPlan: {
-        select: { id: true, planNumber: true, status: true, scheduledFor: true },
+  const fetchEntries = () =>
+    prisma.workInProgress.findMany({
+      where,
+      include: {
+        productionPlan: {
+          select: { id: true, planNumber: true, status: true, scheduledFor: true },
+        },
+        stationWorkOrder: { select: { id: true, station: true, status: true } },
       },
-      stationWorkOrder: { select: { id: true, station: true, status: true } },
-    },
-    orderBy: [{ status: 'asc' }, { productionDate: 'desc' }],
+      orderBy: [{ status: 'asc' }, { productionDate: 'desc' }],
+    });
+
+  let entries = await fetchEntries();
+
+  // Stored rows are snapshots taken when a station last acted. Re-derive them for
+  // the plans still in view so the repository always shows the current rule
+  // (batches × yield) rather than a stale calculation.
+  const activePlanIds = [
+    ...new Set(
+      entries
+        .filter((entry) => entry.status === 'OPEN' || entry.status === 'PARTIAL')
+        .map((entry) => entry.productionPlanId)
+    ),
+  ];
+  if (activePlanIds.length > 0) {
+    await Promise.all(
+      activePlanIds.map((planId) => syncWorkInProgress(planId).catch(() => undefined))
+    );
+    entries = await fetchEntries();
+  }
+
+  // Carry the batch size (the BOM's expected yield) so the UI can read a
+  // remainder like "2 carton" as the fraction of a batch it really is — one
+  // batch produces 5 cartons, so 2 cartons is 0.4 of a batch, not 2 batches.
+  const planItemIds = [...new Set(entries.map((entry) => entry.planItemId).filter(Boolean) as string[])];
+  const planItems = planItemIds.length
+    ? await prisma.productionPlanItem.findMany({
+        where: { id: { in: planItemIds } },
+        select: {
+          id: true,
+          bom: { select: { expectedYield: true, yieldUnit: true } },
+        },
+      })
+    : [];
+  const batchByItem = new Map(
+    planItems.map((item) => [
+      item.id,
+      {
+        batchSize: item.bom?.expectedYield ? Number(item.bom.expectedYield) : null,
+        batchUnit: item.bom?.yieldUnit ?? null,
+      },
+    ])
+  );
+
+  const withBatches = entries.map((entry) => {
+    const batch = entry.planItemId ? batchByItem.get(entry.planItemId) : undefined;
+    return {
+      ...entry,
+      batchSize: batch?.batchSize && batch.batchSize > 0 ? batch.batchSize : null,
+      batchUnit: batch?.batchUnit ?? null,
+    };
   });
 
   const totals = entries.reduce(
@@ -638,7 +714,7 @@ export async function getWorkInProgress(filters?: {
   );
 
   return {
-    entries,
+    entries: withBatches,
     totals: { remaining: round(totals.remaining), transferred: round(totals.transferred) },
   };
 }

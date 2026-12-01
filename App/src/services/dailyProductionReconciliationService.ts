@@ -58,7 +58,8 @@ export async function createDailyReconciliation(options: CreateReconciliationOpt
   let plannedItemCount = plan.items.length;
   let plannedTotalQuantity = 0;
   for (const item of plan.items) {
-    plannedTotalQuantity += Number(item.targetQuantity);
+    // Planned quantity is finished output: batch target × the formula's yield.
+    plannedTotalQuantity += Number(item.targetQuantity) * Number(item.bom?.expectedYield ?? 0);
   }
 
   // Actual output comes from two places depending on the flow:

@@ -813,18 +813,15 @@ router.post("/production-orders", requirePermission("production", "create"), asy
         include: { bom: true },
       });
 
-      // Pre-populate ingredients list
+      // Pre-populate ingredients list. The target is a batch count, so an
+      // absolute line is its per-batch quantity × batches, and a percentage is
+      // taken from one batch's weight (the formula's yield) × batches.
       for (const ing of bom.ingredients) {
-        const expectedYield = Number(bom.expectedYield);
-        const scale = Number(targetQuantity) / (expectedYield > 0 ? expectedYield : 1);
-        const projectedQty = ing.isPercentage
-          ? percentageIngredientPacks(
-              ing.quantity,
-              targetQuantity,
-              bom.finishedSku,
-              ing.material
-            )
-          : Number(ing.quantity) * scale;
+        const batches = Number(targetQuantity);
+        const perBatch = ing.isPercentage
+          ? percentageIngredientPacks(ing.quantity, bom.expectedYield, bom.finishedSku, ing.material)
+          : Number(ing.quantity);
+        const projectedQty = perBatch === null ? null : perBatch * batches;
 
         if (projectedQty === null || !Number.isFinite(projectedQty)) {
           throw new Error(
@@ -928,16 +925,11 @@ router.post("/production-orders/batch", requirePermission("production", "create"
         });
 
         for (const ing of bom.ingredients) {
-          const expectedYield = Number(bom.expectedYield);
-          const scale = targetQuantity / (expectedYield > 0 ? expectedYield : 1);
-          const projectedQty = ing.isPercentage
-            ? percentageIngredientPacks(
-                ing.quantity,
-                targetQuantity,
-                bom.finishedSku,
-                ing.material
-              )
-            : Number(ing.quantity) * scale;
+          const batches = targetQuantity;
+          const perBatch = ing.isPercentage
+            ? percentageIngredientPacks(ing.quantity, bom.expectedYield, bom.finishedSku, ing.material)
+            : Number(ing.quantity);
+          const projectedQty = perBatch === null ? null : perBatch * batches;
 
           if (projectedQty === null || !Number.isFinite(projectedQty)) {
             throw new Error(

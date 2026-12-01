@@ -574,6 +574,33 @@ interface FormulaRequirementLine {
  * Expand one plan item's approved batch formula into per-ingredient requirement
  * lines: `per batch × batches = total required`.
  */
+/**
+ * Conversion between a plan target and finished output.
+ *
+ * A plan target is a number of **batches** — the planner says "run 150 batches of
+ * Curry". The formulation's expected yield states how many finished units one
+ * batch produces, so:
+ *
+ *   finished output = batches × expected yield
+ *   ingredient qty  = quantity per batch × batches
+ *
+ * Every screen and calculation must use these two helpers; a target is never
+ * compared directly to a finished quantity.
+ */
+export function planBatchCount(item: { targetQuantity?: unknown }): number {
+  const batches = Number(item?.targetQuantity ?? 0);
+  return Number.isFinite(batches) ? batches : 0;
+}
+
+export function planExpectedOutput(item: {
+  targetQuantity?: unknown;
+  bom?: { expectedYield?: unknown } | null;
+}): number {
+  const yieldPerBatch = Number(item?.bom?.expectedYield ?? 0);
+  if (!Number.isFinite(yieldPerBatch)) return 0;
+  return planBatchCount(item) * yieldPerBatch;
+}
+
 function computeFormulaRequirements(item: any): FormulaRequirementLine[] {
   const productName = item.bom?.productName ?? "Batch formula";
   const expectedYield = Number(item.bom?.expectedYield ?? 0);
@@ -588,7 +615,7 @@ function computeFormulaRequirements(item: any): FormulaRequirementLine[] {
     throw new Error(`"${productName}" needs a positive planned quantity.`);
   }
 
-  const batchCount = targetQuantity / expectedYield;
+  const batchCount = planBatchCount(item);
   const lines: FormulaRequirementLine[] = [];
 
   for (const ingredient of item.bom?.ingredients ?? []) {
@@ -596,19 +623,21 @@ function computeFormulaRequirements(item: any): FormulaRequirementLine[] {
     let totalRequired: number;
 
     if (ingredient.isPercentage) {
-      const total = percentageIngredientPacks(
+      // A percentage is a share of ONE batch's weight, so the per-batch packs
+      // come from the formula's yield and are then multiplied by the batch count.
+      const perBatch = percentageIngredientPacks(
         ingredient.quantity,
-        targetQuantity,
+        expectedYield,
         item.bom.finishedSku,
         ingredient.material
       );
-      if (total === null) {
+      if (perBatch === null) {
         throw new Error(
           `Cannot calculate ${ingredient.material?.name ?? "ingredient"}: percentage ingredients need a weight per pack on both the finished product and the ingredient`
         );
       }
-      totalRequired = total;
-      perBatchRequired = total / batchCount;
+      perBatchRequired = perBatch;
+      totalRequired = perBatch * batchCount;
     } else {
       perBatchRequired = Number(ingredient.quantity);
       totalRequired = perBatchRequired * batchCount;
@@ -698,7 +727,7 @@ export async function getPlanIngredientRequirements(planId: string) {
     // predate this feature (read-only, never rewrites the consolidated cache).
     const persisted: any[] = item.ingredientRequirements ?? [];
     const batchCount =
-      expectedYield > 0 ? targetQuantity / expectedYield : Number(persisted[0]?.batchCount ?? 0);
+      targetQuantity > 0 ? targetQuantity : Number(persisted[0]?.batchCount ?? 0);
     const rows = persisted.length
       ? persisted.map((row: any) => ({
           materialId: row.materialId,

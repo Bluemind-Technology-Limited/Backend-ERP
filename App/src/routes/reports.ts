@@ -18,6 +18,7 @@ router.get("/production-efficiency", requirePermission("reports", "read"), async
         bom: {
           select: {
             productName: true,
+            expectedYield: true,
             finishedSku: { select: { name: true, sku: true } },
           },
         },
@@ -26,7 +27,10 @@ router.get("/production-efficiency", requirePermission("reports", "read"), async
     });
 
     const rows = orders.map((o) => {
-      const target = Number(o.targetQuantity);
+      const batches = Number(o.targetQuantity);
+      // The order target is a batch count; yield % compares finished units to
+      // what those batches should have produced.
+      const target = batches * Number(o.bom.expectedYield ?? 0);
       const actual = o.actualYield ? Number(o.actualYield) : null;
       const yieldPct = actual !== null && target > 0 ? Math.round((actual / target) * 1000) / 10 : null;
       return {
@@ -34,6 +38,7 @@ router.get("/production-efficiency", requirePermission("reports", "read"), async
         productName: o.bom.finishedSku?.name ?? o.bom.productName,
         sku: o.bom.finishedSku?.sku ?? "",
         status: o.status,
+        batches,
         targetQuantity: target,
         actualYield: actual,
         yieldPct,

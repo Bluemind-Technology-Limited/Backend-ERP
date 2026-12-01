@@ -144,7 +144,9 @@ export async function getProductionFlowReport(filters: {
     const items = plan.items.map((item) => {
       const grinding = item.stageRecords.find((r) => r.stage === 'GRINDING') ?? null;
       const finishing = item.stageRecords.find((r) => r.stage === 'FINISHING') ?? null;
-      const target = Number(item.targetQuantity);
+      const batches = Number(item.targetQuantity);
+      // A plan target is a batch count; the expected output is batches × yield.
+      const target = batches * Number(item.bom?.expectedYield ?? 0);
       const achieved = finishing ? Number(finishing.achievedQuantity) : null;
 
       return {
@@ -152,6 +154,7 @@ export async function getProductionFlowReport(filters: {
         productName: item.bom?.finishedSku?.name ?? item.bom?.productName ?? null,
         sku: item.bom?.finishedSku?.sku ?? null,
         unitOfMeasure: item.bom?.finishedSku?.unitOfMeasure ?? null,
+        batches,
         targetQuantity: target,
         grinding: grinding
           ? {

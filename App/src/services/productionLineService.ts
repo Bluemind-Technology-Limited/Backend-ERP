@@ -17,7 +17,7 @@ import { prisma } from '../lib/db.js';
 import { LedgerEventType } from '@prisma/client';
 import { postLedgerEntry } from '../lib/ledger.js';
 import { logActivity } from './userActivityLogger.js';
-import { consumePlanRequirements } from './productionPlan.js';
+import { consumePlanRequirements, planBatchCount, planExpectedOutput } from './productionPlan.js';
 import { notifyStationWorkOrders, refreshStationWorkOrders, syncWorkInProgress, STATION_LABELS, STATION_ORDER } from './productionStationService.js';
 
 const ISSUABLE_PLAN_STATUSES = ['SCHEDULED', 'IN_PROGRESS'];
@@ -227,11 +227,11 @@ function summarize(plan: any) {
       .reduce((sum: number, record: any) => sum + Number(record[field] ?? 0), 0);
 
   const grindingDone = items.filter((item) => {
-    const target = Number(item.targetQuantity ?? 0);
+    const target = planBatchCount(item);
     return target > 0 && totalOf(item, 'GRINDING', 'achievedQuantity') >= target - 0.0001;
   }).length;
   const finishingDone = items.filter((item) => {
-    const target = Number(item.targetQuantity ?? 0);
+    const target = planExpectedOutput(item);
     return target > 0 && totalOf(item, 'FINISHING', 'achievedQuantity') >= target - 0.0001;
   }).length;
   const issuedIngredients = aggs.filter((a) => a.status === 'RELEASED').length;
@@ -263,11 +263,11 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
     const grinding = stageRecords.filter((r) => r.stage === 'GRINDING');
     const finishing = stageRecords.filter((r) => r.stage === 'FINISHING');
 
-    const target = Number(item.targetQuantity ?? 0);
+    const batches = planBatchCount(item);
     const expectedYield = Number(item.bom?.expectedYield ?? 0);
-    // One batch = one unit of the planned quantity: the grinder works through the
-    // quantity one batch at a time, so the batch count is the quantity itself.
-    const expectedBatches = target;
+    // The plan target is a batch count; the formula's yield turns it into the
+    // finished quantity every station compares against.
+    const expectedOutput = planExpectedOutput(item);
 
     const groundQuantity = grinding.reduce((sum, r) => sum + Number(r.achievedQuantity), 0);
     const receivedQuantity = grinding.reduce(
@@ -278,8 +278,8 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
     const achievedQuantity = finishing.reduce((sum, r) => sum + Number(r.achievedQuantity), 0);
     const rejectedQuantity = finishing.reduce((sum, r) => sum + Number(r.rejectedQuantity ?? 0), 0);
 
-    const grindingOutstanding = Math.max(0, Number((target - groundQuantity).toFixed(4)));
-    const finishingOutstanding = Math.max(0, Number((target - achievedQuantity).toFixed(4)));
+    const grindingOutstanding = Math.max(0, Number((batches - groundQuantity).toFixed(4)));
+    const finishingOutstanding = Math.max(0, Number((expectedOutput - achievedQuantity).toFixed(4)));
     const grindingStatus =
       grindingOutstanding <= 0.0001
         ? 'COMPLETED'
@@ -301,7 +301,8 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
       grindingRecord: grinding[grinding.length - 1] ?? null,
       finishingRecord: finishing[finishing.length - 1] ?? null,
       expectedYield: Number(expectedYield.toFixed(4)),
-      expectedBatches: Number(expectedBatches.toFixed(4)),
+      expectedBatches: Number(batches.toFixed(4)),
+      expectedOutput: Number(expectedOutput.toFixed(4)),
       groundQuantity: Number(groundQuantity.toFixed(4)),
       receivedQuantity: Number(receivedQuantity.toFixed(4)),
       batchesGround: Number(batchesGround.toFixed(4)),
@@ -309,7 +310,7 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
       rejectedQuantity: Number(rejectedQuantity.toFixed(4)),
       grindingOutstanding,
       finishingOutstanding,
-      variance: Number((achievedQuantity - target).toFixed(4)),
+      variance: Number((achievedQuantity - expectedOutput).toFixed(4)),
       grindingStatus,
       finishingStatus,
       stationStatus: finishingStatus,
@@ -716,6 +717,7 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
             bom: {
               select: {
                 productName: true,
+                expectedYield: true,
                 finishedSku: { select: { name: true, unitOfMeasure: true } },
               },
             },
@@ -781,10 +783,13 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
   for (const record of stageRecords) {
     const entry = day(new Date(record.productionDate));
     const product = record.planItem?.bom?.finishedSku?.name ?? record.planItem?.bom?.productName ?? '—';
-    // "Expected" is the plan target; inputQuantity is only what the operator
-    // submitted for this record (grinding defaults it to the outstanding qty),
-    // so using it here would always show achieved = expected.
-    const expected = Number(record.planItem?.targetQuantity ?? record.inputQuantity);
+    // "Expected" is what the plan's batch target should produce. Grinding is
+    // recorded in batches; finishing is recorded in finished units.
+    const expected = record.planItem
+      ? record.stage === 'GRINDING'
+        ? planBatchCount(record.planItem)
+        : planExpectedOutput(record.planItem)
+      : Number(record.inputQuantity);
     const achieved = Number(record.achievedQuantity);
     const value = achieved * Number(record.unitCost ?? 0);
 
@@ -799,7 +804,7 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
       product,
       expected,
       achieved,
-      unit: record.unitOfMeasure,
+      unit: record.stage === 'GRINDING' ? 'batch' : record.unitOfMeasure,
       value,
       machine: record.machine
         ? `${record.machine.name}${record.machine.code ? ` (${record.machine.code})` : ''}`
@@ -909,7 +914,11 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
     ? await Promise.all([
         prisma.productionPlanItem.findMany({
           where: { id: { in: involvedPlanItemIds } },
-          select: { id: true, targetQuantity: true },
+          select: {
+            id: true,
+            targetQuantity: true,
+            bom: { select: { expectedYield: true } },
+          },
         }),
         prisma.productionStageRecord.groupBy({
           by: ['planItemId'],
@@ -919,7 +928,9 @@ export async function getDailyRecords(filters?: { from?: string; to?: string }) 
       ])
     : [[], []];
 
-  const targetMap = new Map(planItemTargets.map((item) => [item.id, Number(item.targetQuantity)]));
+  const targetMap = new Map(
+    planItemTargets.map((item) => [item.id, planExpectedOutput(item as any)])
+  );
   const finishedMap = new Map(
     finishingTotals.map((row) => [row.planItemId, Number(row._sum.achievedQuantity ?? 0)])
   );
@@ -1361,7 +1372,7 @@ export async function submitFinishingRecord(data: {
     throw new Error('Rejected quantity cannot be negative');
   }
 
-  const required = Number(item.targetQuantity);
+  const required = planExpectedOutput(item);
   const planId = item.productionPlanId;
 
   // WIP carryover: how much unused ground output from earlier batches this one draws on.
@@ -1428,10 +1439,13 @@ export async function submitFinishingRecord(data: {
     // for. Outstanding quantities must be explicitly reconciled/closed first.
     const allItems = await tx.productionPlanItem.findMany({
       where: { productionPlanId: planId },
-      include: { stageRecords: true },
+      include: {
+        stageRecords: true,
+        bom: { select: { expectedYield: true } },
+      },
     });
     const allFinished = allItems.every((planItem) => {
-      const target = Number(planItem.targetQuantity);
+      const target = planExpectedOutput(planItem);
       const finished = planItem.stageRecords
         .filter((record) => record.stage === 'FINISHING')
         .reduce((sum, record) => sum + Number(record.achievedQuantity), 0);
@@ -1496,7 +1510,12 @@ export async function closePlanOutstanding(data: {
       id: true,
       planNumber: true,
       status: true,
-      items: { include: { stageRecords: true } },
+      items: {
+        include: {
+          stageRecords: true,
+          bom: { select: { expectedYield: true } },
+        },
+      },
     },
   });
   if (!plan) throw new Error('Production plan not found');
@@ -1504,7 +1523,7 @@ export async function closePlanOutstanding(data: {
   if (plan.status === 'CANCELLED') throw new Error('Cancelled production plans cannot be reconciled');
 
   const outstanding = plan.items.map((item) => {
-    const target = Number(item.targetQuantity);
+    const target = planExpectedOutput(item);
     const finished = item.stageRecords
       .filter((record) => record.stage === 'FINISHING')
       .reduce((sum, record) => sum + Number(record.achievedQuantity), 0);
