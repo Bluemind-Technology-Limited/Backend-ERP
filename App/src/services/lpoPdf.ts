@@ -35,7 +35,7 @@ export interface LpoPdfInput {
 }
 
 const COMPANY = {
-  name: process.env.COMPANY_NAME?.trim() || "KIB Group",
+  name: process.env.COMPANY_NAME?.trim() || "KIB FOODS GROUP",
   address: process.env.COMPANY_ADDRESS?.trim() || "",
   phone: process.env.COMPANY_PHONE?.trim() || "",
   email: process.env.COMPANY_EMAIL?.trim() || "procurement@kibgroup.com",

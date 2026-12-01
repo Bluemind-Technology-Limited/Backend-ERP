@@ -1675,3 +1675,23 @@ model Notification {
   @@index([createdAt])
   @@map("notifications")
 }
+
+// ---------------------------------------------------------------------------
+// 9. Password reset (email OTP)
+// ---------------------------------------------------------------------------
+
+/// One-time 6-digit code emailed to reset a forgotten password. Only the HMAC
+/// of the code is stored. Newer codes supersede older ones; a code is valid for
+/// 30 minutes and allows a small number of verification attempts.
+model PasswordResetOtp {
+  id         String    @id @default(uuid())
+  email      String
+  otpHash    String    @map("otp_hash")
+  expiresAt  DateTime  @map("expires_at")
+  attempts   Int       @default(0)
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@index([email, createdAt])
+  @@map("password_reset_otps")
+}

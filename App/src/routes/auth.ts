@@ -4,6 +4,12 @@ import { requireAuth } from "../middleware/auth.js";
 import { requirePermission } from "../middleware/rbac.js";
 import { prisma } from "../lib/db.js";
 import { logActivity } from "../services/userActivityLogger.js";
+import {
+  sendPasswordResetOtp,
+  resetPasswordWithOtp,
+  PasswordResetError,
+} from "../services/passwordReset.js";
+import { sendWelcomeEmail } from "../services/welcomeEmail.js";
 
 const router: Router = Router();
 
@@ -94,7 +100,16 @@ router.post("/users", requireAuth, requirePermission("admin", "create"), async (
       select: { id: true, email: true, username: true, fullName: true, role: true, isActive: true, createdAt: true },
     });
 
-    res.status(201).json({ user: profile, tempPass });
+    // Send the welcome email with the temporary password. Provisioning must not
+    // fail if mail delivery does — the admin still gets the password below.
+    const welcome = await sendWelcomeEmail({
+      fullName,
+      email,
+      role,
+      tempPassword: tempPass,
+    });
+
+    res.status(201).json({ user: profile, tempPass, welcomeEmailSent: welcome.sent });
   } catch (error: any) {
     console.error("POST /auth/users error:", error);
     res.status(500).json({ error: error?.message || "Database error" });
@@ -330,6 +345,56 @@ router.post("/change-password", requireAuth, async (req: Request, res: Response)
   } catch (error: any) {
     console.error("POST /auth/change-password error:", error);
     res.status(500).json({ error: error?.message || "Could not change the password" });
+  }
+});
+
+/**
+ * POST /auth/forgot-password
+ * Public. Emails a 6-digit reset code (30-minute expiry) when the address
+ * belongs to an active account. The response is always generic so this cannot
+ * be used to discover registered emails.
+ */
+router.post("/forgot-password", async (req: Request, res: Response) => {
+  try {
+    const { email } = req.body ?? {};
+    if (typeof email !== "string" || !email.trim()) {
+      return res.status(400).json({ error: "Enter your email address" });
+    }
+
+    await sendPasswordResetOtp(email);
+    res.json({
+      success: true,
+      message: "If an account exists for that email, a 6-digit code is on its way.",
+    });
+  } catch (error: any) {
+    if (error instanceof PasswordResetError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("POST /auth/forgot-password error:", error);
+    res.status(500).json({ error: "Could not send the reset code" });
+  }
+});
+
+/**
+ * POST /auth/reset-password
+ * Public. Verifies the emailed code and sets the new Supabase Auth password.
+ * The code is single-use and expires after 30 minutes.
+ */
+router.post("/reset-password", async (req: Request, res: Response) => {
+  try {
+    const { email, otp, newPassword } = req.body ?? {};
+    if (typeof email !== "string" || !email.trim()) {
+      return res.status(400).json({ error: "Enter your email address" });
+    }
+
+    await resetPasswordWithOtp(email, String(otp ?? ""), String(newPassword ?? ""));
+    res.json({ success: true, message: "Your password has been updated. You can sign in now." });
+  } catch (error: any) {
+    if (error instanceof PasswordResetError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("POST /auth/reset-password error:", error);
+    res.status(500).json({ error: "Could not reset the password" });
   }
 });
 

@@ -501,7 +501,7 @@ export async function sendPurchaseOrderLpos(input: SendPurchaseOrderLposInput) {
       const { error } = await resend.emails.send({
         from,
         to: supplierEmail,
-        subject: `Local Purchase Order ${lpoNumber} — ${process.env.COMPANY_NAME || "KIB Group"}`,
+        subject: `Local Purchase Order ${lpoNumber} — ${process.env.COMPANY_NAME || "KIB FOODS GROUP"}`,
         html: `
           <div style="font-family:Arial,sans-serif;color:#171717;line-height:1.5">
             <p>Dear ${supplier.contactPerson || supplier.name},</p>
@@ -509,7 +509,7 @@ export async function sendPurchaseOrderLpos(input: SendPurchaseOrderLposInput) {
             covering ${group.lines.length} item(s) totalling
             <strong>${new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(group.total)}</strong>.</p>
             <p>Kindly acknowledge receipt and confirm the delivery date.</p>
-            <p>Regards,<br/>${process.env.COMPANY_NAME || "KIB Group"} Procurement</p>
+            <p>Regards,<br/>${process.env.COMPANY_NAME || "KIB FOODS GROUP"} Procurement</p>
           </div>
         `,
         attachments: [

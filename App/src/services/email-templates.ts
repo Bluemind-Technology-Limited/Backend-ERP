@@ -144,11 +144,188 @@ export function generateStockEmailHTML(
     </div>
 
     <div class="footer">
-      <p>This is an automated report from KIB Group ERP System. Please do not reply to this email.</p>
+      <p>This is an automated report from KIB FOODS GROUP ERP System. Please do not reply to this email.</p>
       <p style="margin-top: 8px;">For questions, contact your inventory management team.</p>
     </div>
   </div>
 </body>
 </html>
   `.trim();
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const KIB_COMPANY_NAME = "KIB FOODS GROUP";
+const KIB_ADDRESS = "Ado, Karu, Nasarawa State";
+const KIB_LOGO_URL = "https://pub-a82508b806e14654981fff0241a4bd9d.r2.dev/KIB.png";
+const KIB_RED = "#EA4335";
+const KIB_SUPPORT_EMAIL = process.env.COMPANY_EMAIL || "procurement@kibgroup.com";
+
+/**
+ * Shared KIB email shell: logo header, 600px card, transactional footer with
+ * the company address. Both the welcome and the OTP emails render inside it.
+ */
+function renderKibEmailLayout(title: string, bodyHtml: string): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f4f5f7;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:8px;padding:40px 44px;box-sizing:border-box;">
+          <tr>
+            <td style="padding-bottom:28px;">
+              <a href="${KIB_LOGO_URL}" style="text-decoration:none;">
+                <img src="${KIB_LOGO_URL}" alt="${KIB_COMPANY_NAME}" height="42" style="display:block;height:42px;width:auto;border:0;outline:none;" />
+              </a>
+            </td>
+          </tr>
+
+          ${bodyHtml}
+
+          <tr>
+            <td style="border-top:1px solid #f3f4f6;padding-top:28px;padding-bottom:20px;font-size:13px;line-height:20px;color:#4b5563;">
+              You have received this email from <span style="color:${KIB_RED};font-weight:600;">${KIB_COMPANY_NAME}</span> as part of your account activity. If you did not expect this email, you can safely ignore it or contact us at
+              <a href="mailto:${KIB_SUPPORT_EMAIL}" style="color:${KIB_RED};text-decoration:none;">${KIB_SUPPORT_EMAIL}</a>.
+            </td>
+          </tr>
+          <tr>
+            <td style="font-size:13px;line-height:20px;color:#4b5563;padding-bottom:8px;">
+              &copy; ${new Date().getFullYear()} ${KIB_COMPANY_NAME}, ${KIB_ADDRESS}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding-top:18px;">
+              <img src="${KIB_LOGO_URL}" alt="${KIB_COMPANY_NAME}" height="28" style="display:block;height:28px;width:auto;border:0;outline:none;" />
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`.trim();
+}
+
+/** Branded 6-digit password-reset code email. */
+export function generatePasswordResetEmailHTML(
+  fullName: string,
+  otp: string,
+  expiresMinutes: number
+): string {
+  const name = escapeHtml(fullName?.trim() || "there");
+
+  const body = `
+    <tr>
+      <td style="font-size:16px;line-height:24px;color:#1f2937;padding-bottom:20px;">Hi ${name},</td>
+    </tr>
+    <tr>
+      <td style="font-size:16px;line-height:24px;color:#1f2937;padding-bottom:24px;">
+        This is your one-time password reset code.
+      </td>
+    </tr>
+    <tr>
+      <td style="padding-bottom:28px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#fef2f2;border-radius:8px;">
+          <tr>
+            <td align="center" style="padding:32px 16px;font-size:32px;font-weight:700;letter-spacing:12px;color:${KIB_RED};font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;">
+              ${otp}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td style="font-size:15px;line-height:24px;color:#1f2937;padding-bottom:16px;">
+        This code is only active for the next <strong>${expiresMinutes} minutes</strong>. Once the code expires you will have to request a new one.
+      </td>
+    </tr>
+    <tr>
+      <td style="font-size:13px;line-height:20px;color:#4b5563;padding-bottom:8px;">
+        Enter this code in the KIB ERP app along with your new password. If you did not request a password reset, you can safely ignore this email — your password will not change.
+      </td>
+    </tr>
+  `;
+
+  return renderKibEmailLayout("Your KIB verification code", body);
+}
+
+/** Branded welcome email sent when an admin provisions an account. */
+export function generateWelcomeEmailHTML(params: {
+  fullName: string;
+  email: string;
+  roleLabel: string;
+  tempPassword: string;
+  loginUrl?: string;
+}): string {
+  const name = escapeHtml(params.fullName?.trim() || "there");
+  const email = escapeHtml(params.email);
+  const tempPassword = escapeHtml(params.tempPassword);
+  const loginUrl = params.loginUrl?.trim();
+
+  const ctaRows = loginUrl
+    ? `<tr>
+        <td style="padding-bottom:28px;">
+          <a href="${escapeHtml(loginUrl)}" style="display:inline-block;background-color:${KIB_RED};color:#ffffff;font-size:15px;font-weight:600;text-decoration:none;padding:14px 26px;border-radius:6px;">Log in to your account</a>
+        </td>
+      </tr>
+      <tr>
+        <td style="font-size:14px;line-height:22px;color:#1f2937;padding-bottom:36px;word-break:break-all;">
+          <strong>Or copy and paste the following URL into your browser:</strong><br />
+          <a href="${escapeHtml(loginUrl)}" style="color:${KIB_RED};text-decoration:none;">${escapeHtml(loginUrl)}</a>
+        </td>
+      </tr>`
+    : `<tr>
+        <td style="font-size:14px;line-height:22px;color:#4b5563;padding-bottom:36px;">
+          Sign in through your organisation&apos;s KIB ERP portal using the email address above.
+        </td>
+      </tr>`;
+
+  const body = `
+    <tr>
+      <td style="font-size:28px;font-weight:700;line-height:36px;letter-spacing:-0.5px;color:#111827;padding-bottom:20px;">
+        Welcome to ${KIB_COMPANY_NAME}
+      </td>
+    </tr>
+    <tr>
+      <td style="font-size:16px;line-height:24px;color:#1f2937;padding-bottom:16px;">Hi ${name},</td>
+    </tr>
+    <tr>
+      <td style="font-size:16px;line-height:25px;color:#1f2937;padding-bottom:24px;">
+        Your ${KIB_COMPANY_NAME} account has been created. Use the temporary password below along with your email address (<strong>${email}</strong>) to sign in for the first time.
+      </td>
+    </tr>
+    <tr>
+      <td style="padding-bottom:24px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f4f5f6;border-radius:8px;">
+          <tr>
+            <td align="center" style="padding:24px 16px;">
+              <div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:1px;color:#6b7280;padding-bottom:8px;">Temporary Password</div>
+              <div style="font-size:24px;font-weight:700;letter-spacing:2px;color:#111827;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;">${tempPassword}</div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td style="font-size:15px;line-height:24px;color:#1f2937;padding-bottom:24px;">
+        For security, change this temporary password right after signing in from <strong>Account settings</strong>. You can also set your own now using <strong>“Forgot your password?”</strong> on the sign-in screen — we&apos;ll email you a 6-digit code valid for 30 minutes.
+      </td>
+    </tr>
+    ${ctaRows}
+  `;
+
+  return renderKibEmailLayout(`Welcome to ${KIB_COMPANY_NAME}`, body);
 }

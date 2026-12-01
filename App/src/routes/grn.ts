@@ -56,6 +56,7 @@ router.get("/", requirePermission("procurement", "read"), async (req: Request, r
                 ingredientCode: true,
                 yearCode: true,
                 supplierBatchNumber: true,
+                supplier: { select: { id: true, name: true } },
               },
             },
           },
@@ -99,6 +100,7 @@ router.get("/lot-preview", requirePermission("procurement", "read"), async (req:
                   traceabilityCode: true,
                 },
               },
+              supplier: { select: { id: true, name: true, vendorCode: true } },
             },
           },
         },
@@ -110,26 +112,34 @@ router.get("/lot-preview", requirePermission("procurement", "read"), async (req:
       const items = [];
 
       for (const item of po.items) {
+        // Each line can belong to a different supplier (LPOs are split per
+        // supplier), so the lot code follows the line's supplier — not the PO
+        // header, which is only a fallback.
+        const lineSupplier = item.supplier ?? po.supplier;
         const next = await nextSetNumber(prisma, {
-          supplierId: po.supplierId ?? null,
+          supplierId: lineSupplier?.id ?? po.supplierId ?? null,
           materialId: item.materialId,
           yearCode,
         });
-        const setNumber = Math.max(next, (lastSuggested.get(item.materialId) ?? 0) + 1);
-        lastSuggested.set(item.materialId, setNumber);
+        const suggestionKey = `${lineSupplier?.id ?? "po"}:${item.materialId}`;
+        const setNumber = Math.max(next, (lastSuggested.get(suggestionKey) ?? 0) + 1);
+        lastSuggested.set(suggestionKey, setNumber);
 
         const parts = {
-          vendorCode: po.supplier?.vendorCode ?? null,
+          vendorCode: lineSupplier?.vendorCode ?? null,
           ingredientCode: item.material.traceabilityCode ?? null,
           setNumber,
           yearCode,
         };
 
         items.push({
+          poItemId: item.id,
           materialId: item.materialId,
           materialName: item.material.name,
           materialSku: item.material.sku,
           unitOfMeasure: item.unitOfMeasure,
+          supplierId: lineSupplier?.id ?? null,
+          supplierName: lineSupplier?.name ?? null,
           setNumber,
           lotCode: buildLotCode(parts),
           missing: missingLotCodeParts(parts),
@@ -276,7 +286,11 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
       ? await prisma.purchaseOrder.findUnique({
           where: { id: poId },
           include: {
-            items: true,
+            items: {
+              include: {
+                supplier: { select: { id: true, name: true, vendorCode: true } },
+              },
+            },
             supplier: { select: { id: true, name: true, vendorCode: true } },
           },
         })
@@ -409,10 +423,19 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
           throw new Error("Finished goods cannot be received through a GRN");
         }
 
-        // Supplier for this line. PO-backed receipts use the PO supplier; direct
-        // receipts take it from the material (no supplier step in the UI).
+        // Supplier for this line. A PO can carry lines from different suppliers
+        // (each LPO is sent separately), so prefer the PO line's supplier and
+        // fall back to the PO header only when the line has none.
+        const poLine = po?.items.find((p) =>
+          it.poItemId ? p.id === String(it.poItemId) : p.materialId === materialId
+        );
+
         let lineSupplier = supplier;
         let lineSupplierId = supplierId;
+        if (!isDirect && poLine?.supplier) {
+          lineSupplier = poLine.supplier;
+          lineSupplierId = poLine.supplier.id;
+        }
         if (isDirect) {
           const requestedItemSupplierId = it.supplierId ? String(it.supplierId) : null;
           if (requestedItemSupplierId) {
@@ -470,8 +493,7 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
         });
 
         // 2. GRN item
-        const poItem = po?.items.find((p) => p.materialId === materialId);
-        const resolvedUnitCost = Number(unitCost ?? poItem?.unitCost ?? 0);
+        const resolvedUnitCost = Number(unitCost ?? poLine?.unitCost ?? 0);
         await tx.goodsReceiptItem.create({
           data: {
             grnId: receipt.id,
@@ -511,9 +533,9 @@ router.post("/", requirePermission("procurement", "create"), async (req: Request
         });
 
         // 5. Update PO received quantities
-        if (poItem) {
+        if (poLine) {
           await tx.purchaseOrderItem.update({
-            where: { id: poItem.id },
+            where: { id: poLine.id },
             data: { receivedQty: { increment: Number(quantity) } },
           });
         }

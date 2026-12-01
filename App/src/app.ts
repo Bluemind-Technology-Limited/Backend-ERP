@@ -21,7 +21,7 @@ app.use(activityLoggerMiddleware());
 app.get("/", (req: Request, res: Response) => {
   res.json({
     status: "ok",
-    message: "KIB Group Backend API Server is running!"
+    message: "KIB FOODS GROUP Backend API Server is running!"
   });
 });
 
