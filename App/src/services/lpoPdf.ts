@@ -12,7 +12,6 @@ export interface LpoLine {
   sku: string;
   quantity: number;
   unitOfMeasure: string;
-  unitCost: number;
 }
 
 export interface LpoSupplier {
@@ -41,16 +40,9 @@ const COMPANY = {
   email: process.env.COMPANY_EMAIL?.trim() || "procurement@kibgroup.com",
 };
 
-const CURRENCY = process.env.LPO_CURRENCY?.trim() || "NGN";
 const DEFAULT_TERMS =
   "Please supply the items listed above in accordance with the agreed specifications. " +
   "Quote this LPO number on all correspondence, invoices and delivery documents.";
-
-const money = (value: number) =>
-  `${CURRENCY} ${new Intl.NumberFormat("en-NG", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(Number.isFinite(value) ? value : 0)}`;
 
 const formatDate = (value?: Date | null) =>
   value
@@ -72,33 +64,26 @@ function drawTableHeader(doc: PDFKit.PDFDocument, y: number) {
   doc.text("SKU", columns.sku, y + 7, { width: columns.skuWidth });
   doc.text("Qty", columns.qty, y + 7, { width: columns.qtyWidth, align: "right" });
   doc.text("UOM", columns.uom, y + 7, { width: columns.uomWidth });
-  doc.text("Unit Price", columns.price, y + 7, { width: columns.priceWidth, align: "right" });
-  doc.text("Amount", columns.amount, y + 7, { width: columns.amountWidth, align: "right" });
 
   return y + 22;
 }
 
 function tableColumns(left: number) {
   const noWidth = 22;
-  const descWidth = 150;
-  const skuWidth = 58;
-  const qtyWidth = 48;
-  const uomWidth = 40;
-  const priceWidth = 78;
-  const amountWidth = 119;
+  const descWidth = 240;
+  const skuWidth = 90;
+  const qtyWidth = 80;
+  const uomWidth = 83;
 
   const no = left;
   const desc = no + noWidth;
   const sku = desc + descWidth;
   const qty = sku + skuWidth;
   const uom = qty + qtyWidth;
-  const price = uom + uomWidth;
-  const amount = price + priceWidth;
 
   return {
-    no, noWidth, desc, descWidth, sku, skuWidth, qty, qtyWidth,
-    uom, uomWidth, price, priceWidth, amount, amountWidth,
-    totalWidth: noWidth + descWidth + skuWidth + qtyWidth + uomWidth + priceWidth + amountWidth,
+    no, noWidth, desc, descWidth, sku, skuWidth, qty, qtyWidth, uom, uomWidth,
+    totalWidth: noWidth + descWidth + skuWidth + qtyWidth + uomWidth,
   };
 }
 
@@ -275,7 +260,6 @@ function render(doc: PDFKit.PDFDocument, input: LpoPdfInput) {
       .strokeColor("#E9E9E9")
       .stroke();
 
-    const amount = Number(line.quantity) * Number(line.unitCost);
     const textY = y + 6;
 
     doc.fillColor("#171717").font("Helvetica").fontSize(8);
@@ -284,48 +268,14 @@ function render(doc: PDFKit.PDFDocument, input: LpoPdfInput) {
     doc.text(line.sku || "—", columns.sku, textY, { width: columns.skuWidth });
     doc.text(String(line.quantity), columns.qty, textY, { width: columns.qtyWidth, align: "right" });
     doc.text(line.unitOfMeasure, columns.uom, textY, { width: columns.uomWidth });
-    doc.text(money(Number(line.unitCost)), columns.price, textY, {
-      width: columns.priceWidth,
-      align: "right",
-    });
-    doc.font("Helvetica-Bold").text(money(amount), columns.amount, textY, {
-      width: columns.amountWidth,
-      align: "right",
-    });
 
     y += rowHeight;
   });
 
   // -------------------------------------------------------------------------
-  // Total
-  // -------------------------------------------------------------------------
-  const total = input.lines.reduce(
-    (sum, line) => sum + Number(line.quantity) * Number(line.unitCost),
-    0
-  );
-
-  y += 10;
-  doc
-    .moveTo(left + columns.totalWidth - 260, y)
-    .lineTo(left + columns.totalWidth, y)
-    .lineWidth(1)
-    .strokeColor("#D9D9D9")
-    .stroke();
-
-  doc.fillColor("#171717").font("Helvetica-Bold").fontSize(9);
-  doc.text("TOTAL", left + columns.totalWidth - 260, y + 8, {
-    width: 150,
-    align: "right",
-  });
-  doc.fontSize(11).text(money(total), left + columns.totalWidth - 110, y + 7, {
-    width: 110,
-    align: "right",
-  });
-
-  // -------------------------------------------------------------------------
   // Notes / terms
   // -------------------------------------------------------------------------
-  y += 40;
+  y += 20;
   if (y > doc.page.height - 190) {
     doc.addPage();
     y = doc.page.margins.top;

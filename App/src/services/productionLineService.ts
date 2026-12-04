@@ -232,7 +232,9 @@ function summarize(plan: any) {
   }).length;
   const finishingDone = items.filter((item) => {
     const target = planExpectedOutput(item);
-    return target > 0 && totalOf(item, 'FINISHING', 'achievedQuantity') >= target - 0.0001;
+    return (
+      target > 0 && totalOf(item, 'FINISHING', 'achievedQuantity') >= target - 0.0001
+    );
   }).length;
   const issuedIngredients = aggs.filter((a) => a.status === 'RELEASED').length;
 
@@ -277,9 +279,16 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
     const batchesGround = grinding.reduce((sum, r) => sum + Number(r.batchesProcessed ?? 0), 0);
     const achievedQuantity = finishing.reduce((sum, r) => sum + Number(r.achievedQuantity), 0);
     const rejectedQuantity = finishing.reduce((sum, r) => sum + Number(r.rejectedQuantity ?? 0), 0);
+    // Achieved is net of rejects on entry, so it is already the finished quantity.
+    const netFinished = Math.max(0, Number(achievedQuantity.toFixed(4)));
 
     const grindingOutstanding = Math.max(0, Number((batches - groundQuantity).toFixed(4)));
-    const finishingOutstanding = Math.max(0, Number((expectedOutput - achievedQuantity).toFixed(4)));
+    const finishingOutstanding = Math.max(0, Number((expectedOutput - netFinished).toFixed(4)));
+    // Ground batches in the finished unit: the production station receives the
+    // batches the grinder produced, and each batch yields `expectedYield` cartons.
+    const groundedOutput = Number(
+      ((expectedYield > 0 ? groundQuantity * expectedYield : groundQuantity)).toFixed(4)
+    );
     const grindingStatus =
       grindingOutstanding <= 0.0001
         ? 'COMPLETED'
@@ -304,13 +313,15 @@ function enrichItems(plan: any, carryover?: Map<string, number>) {
       expectedBatches: Number(batches.toFixed(4)),
       expectedOutput: Number(expectedOutput.toFixed(4)),
       groundQuantity: Number(groundQuantity.toFixed(4)),
+      /** Ground output converted to the finished unit (batches × yield). */
+      groundedOutput,
       receivedQuantity: Number(receivedQuantity.toFixed(4)),
       batchesGround: Number(batchesGround.toFixed(4)),
-      achievedQuantity: Number(achievedQuantity.toFixed(4)),
+      achievedQuantity: Number(netFinished.toFixed(4)),
       rejectedQuantity: Number(rejectedQuantity.toFixed(4)),
       grindingOutstanding,
       finishingOutstanding,
-      variance: Number((achievedQuantity - expectedOutput).toFixed(4)),
+      variance: Number((netFinished - expectedOutput).toFixed(4)),
       grindingStatus,
       finishingStatus,
       stationStatus: finishingStatus,
@@ -1060,6 +1071,71 @@ export async function issuePlanIngredients(data: {
   return getPlanStationView(plan.id);
 }
 
+/**
+ * Recorded stage work, newest first — the station history panel.
+ */
+export async function getStageRecordHistory(stage: 'GRINDING' | 'FINISHING', limit = 100) {
+  const records = await prisma.productionStageRecord.findMany({
+    where: { stage },
+    orderBy: { recordedAt: 'desc' },
+    take: Math.min(Math.max(Number(limit) || 100, 1), 500),
+    include: {
+      productionPlan: { select: { planNumber: true } },
+      planItem: {
+        select: {
+          bom: {
+            select: {
+              productName: true,
+              yieldUnit: true,
+              finishedSku: { select: { name: true } },
+            },
+          },
+        },
+      },
+      machine: { select: { name: true } },
+    },
+  });
+
+  const userIds = [...new Set(records.map((record) => record.recordedById))];
+  const warehouseIds = [...new Set(records.map((record) => record.warehouseId).filter(Boolean))] as string[];
+
+  const [users, warehouses] = await Promise.all([
+    userIds.length
+      ? prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, fullName: true },
+        })
+      : Promise.resolve([]),
+    warehouseIds.length
+      ? prisma.warehouse.findMany({
+          where: { id: { in: warehouseIds } },
+          select: { id: true, name: true },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const userNameById = new Map(users.map((user) => [user.id, user.fullName]));
+  const warehouseNameById = new Map(warehouses.map((warehouse) => [warehouse.id, warehouse.name]));
+
+  return records.map((record) => ({
+    id: record.id,
+    stage: record.stage,
+    planNumber: record.productionPlan?.planNumber ?? null,
+    product: record.planItem?.bom?.finishedSku?.name ?? record.planItem?.bom?.productName ?? '—',
+    unit: record.unitOfMeasure ?? record.planItem?.bom?.yieldUnit ?? '',
+    receivedQuantity: record.receivedQuantity === null ? null : Number(record.receivedQuantity),
+    achievedQuantity: Number(record.achievedQuantity),
+    rejectedQuantity: Number(record.rejectedQuantity ?? 0),
+    batchNumber: record.batchNumber,
+    machineName: record.machine?.name ?? null,
+    warehouseName: record.warehouseId ? warehouseNameById.get(record.warehouseId) ?? null : null,
+    recordedByName: userNameById.get(record.recordedById) ?? null,
+    recordedAt: record.recordedAt,
+    productionDate: record.productionDate,
+    status: record.status,
+  }));
+}
+
 // ---------------------------------------------------------------------------
 // Station 2 — Grinding supervisor records throughput + input remainders
 // ---------------------------------------------------------------------------
@@ -1077,6 +1153,8 @@ export async function submitGrindingRecord(data: {
   remainders?: Array<{ materialId: string; quantity: number; batchLotId?: string | null; warehouseId?: string | null }>;
   inputs?: Array<{ materialId: string; quantity: number; batchLotId?: string | null }>;
   machineId?: string | null;
+  /** Every machine used for this record; the first becomes the primary. */
+  machineIds?: string[] | null;
   batchNumber?: string | null;
   /** Serial grinding batch number. Omit to take the next block automatically. */
   grindingBatchNumber?: number | string | null;
@@ -1104,24 +1182,33 @@ export async function submitGrindingRecord(data: {
     throw new Error('Ingredients must be released to grinding before this order can be processed');
   }
 
-  // Grinding must be attributed to a real, usable grinding machine so the machine
-  // register is actually exercised by production (and future performance reports).
-  if (!data.machineId) {
-    throw new Error('Select the grinding machine for this record');
+  // Grinding must be attributed to real, usable grinding machines so the machine
+  // register is actually exercised by production. A record may span several
+  // machines; the first selection is stored as the primary `machineId`.
+  const requestedMachineIds = [
+    ...new Set([...(data.machineIds ?? []), data.machineId].filter(Boolean) as string[]),
+  ];
+  if (requestedMachineIds.length === 0) {
+    throw new Error('Select at least one grinding machine for this record');
   }
-  const machine = await prisma.machine.findUnique({
-    where: { id: data.machineId },
+  const selectedMachines = await prisma.machine.findMany({
+    where: { id: { in: requestedMachineIds } },
     include: { category: { select: { code: true, name: true } } },
   });
-  if (!machine) throw new Error('Grinding machine not found');
-  if (machine.category?.code !== 'GRINDING_MACHINE') {
-    throw new Error(`${machine.name} is not a grinding machine`);
+  if (selectedMachines.length !== requestedMachineIds.length) {
+    throw new Error('One of the selected machines could not be found');
   }
-  if (machine.status === 'UNDER_MAINTENANCE' || machine.status === 'OUT_OF_SERVICE') {
-    throw new Error(
-      `${machine.name} is ${machine.status.replace(/_/g, ' ').toLowerCase()} and cannot be used`
-    );
+  for (const machine of selectedMachines) {
+    if (machine.category?.code !== 'GRINDING_MACHINE') {
+      throw new Error(`${machine.name} is not a grinding machine`);
+    }
+    if (machine.status === 'UNDER_MAINTENANCE' || machine.status === 'OUT_OF_SERVICE') {
+      throw new Error(
+        `${machine.name} is ${machine.status.replace(/_/g, ' ').toLowerCase()} and cannot be used`
+      );
+    }
   }
+  const primaryMachineId = requestedMachineIds[0];
 
   const input = Number(data.inputQuantity);
   const achieved = Number(data.achievedQuantity);
@@ -1178,7 +1265,8 @@ export async function submitGrindingRecord(data: {
         batchesProcessed,
         remainderQuantity: remainderTotal,
         unitOfMeasure: item.bom.finishedSku?.unitOfMeasure ?? 'kg',
-        machineId: data.machineId ?? null,
+        machineId: primaryMachineId,
+        machineIds: requestedMachineIds,
         // Finished products carry no lot code: the grinding batch number is the
         // production identity for the ground material. It is the last number of
         // the block this record consumed.
@@ -1318,10 +1406,14 @@ export async function submitGrindingRecord(data: {
 export async function submitFinishingRecord(data: {
   planId: string;
   planItemId: string;
+  /** Ground material actually received from the grinding station. */
+  receivedQuantity?: number;
+  /** Gross finished output produced by this record. */
   achievedQuantity: number;
+  /** @deprecated — unused output now equals received − achieved − rejected. */
   remainderQuantity?: number;
   carryoverUsedQuantity?: number;
-  /** Finished goods rejected/lost during this production record. */
+  /** Finished goods rejected/lost during this production record; subtracted from the achieved quantity. */
   rejectedQuantity?: number;
   warehouseId: string;
   /** Legacy field kept for API compatibility — the QA-approved lot code wins. */
@@ -1371,6 +1463,34 @@ export async function submitFinishingRecord(data: {
   if (!Number.isFinite(rejected) || rejected < 0) {
     throw new Error('Rejected quantity cannot be negative');
   }
+  // Achieved is already net of rejects: the station deducts rejected/lost output
+  // as it is entered, and only that net figure reaches finished-goods stock.
+  const netFinished = achieved;
+
+  // What the production station actually received from grinding. Defaults to the
+  // grinding station's recorded output — which is in batches — converted to the
+  // finished unit with the formulation's yield.
+  const expectedYieldPerBatch = Number(item.bom?.expectedYield ?? 0);
+  const received =
+    data.receivedQuantity === undefined
+      ? Number(
+          (
+            await prisma.productionStageRecord.aggregate({
+              where: { planItemId: item.id, stage: 'GRINDING' },
+              _sum: { achievedQuantity: true },
+            })
+          )._sum.achievedQuantity ?? 0
+        ) * (expectedYieldPerBatch > 0 ? expectedYieldPerBatch : 1)
+      : Number(data.receivedQuantity);
+  if (!Number.isFinite(received) || received < 0) {
+    throw new Error('Received quantity cannot be negative');
+  }
+  // Output can never exceed what the station actually received.
+  if (achieved > received + 0.0001) {
+    throw new Error(
+      `Achieved quantity cannot exceed the received quantity (${Number(received.toFixed(4))})`
+    );
+  }
 
   const required = planExpectedOutput(item);
   const planId = item.productionPlanId;
@@ -1386,13 +1506,13 @@ export async function submitFinishingRecord(data: {
   }
 
   const record = await prisma.$transaction(async (tx) => {
-    if (achieved > 0) {
+    if (netFinished > 0) {
       await postLedgerEntry(tx, {
         eventType: LedgerEventType.PROD_OUTPUT,
         materialId: finishedSku.id,
         batchLotId: null,
         warehouseId: data.warehouseId,
-        quantity: achieved,
+        quantity: netFinished,
         unitOfMeasure: finishedSku.unitOfMeasure ?? 'kg',
         referenceType: 'PLAN_FINISHING',
         referenceId: planId,
@@ -1407,6 +1527,7 @@ export async function submitFinishingRecord(data: {
         planItemId: item.id,
         stage: 'FINISHING',
         inputQuantity: required,
+        receivedQuantity: received,
         achievedQuantity: achieved,
         rejectedQuantity: rejected,
         remainderQuantity: Number(data.remainderQuantity ?? 0),
@@ -1425,14 +1546,15 @@ export async function submitFinishingRecord(data: {
     });
 
     // actualYield is the cumulative finished quantity for this batch, not just
-    // the last partial record.
-    const finishedTotal = await tx.productionStageRecord.aggregate({
+    // the last partial record. Achieved is already net of rejects.
+    const finishedTotals = await tx.productionStageRecord.aggregate({
       where: { planItemId: item.id, stage: 'FINISHING' },
       _sum: { achievedQuantity: true },
     });
+    const finishedNet = Number(finishedTotals._sum.achievedQuantity ?? 0);
     await tx.productionPlanItem.update({
       where: { id: item.id },
-      data: { actualYield: Number(finishedTotal._sum.achievedQuantity ?? 0) },
+      data: { actualYield: Number(finishedNet.toFixed(4)) },
     });
 
     // Complete only when every batch's required quantity is fully accounted

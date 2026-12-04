@@ -454,7 +454,6 @@ export async function sendPurchaseOrderLpos(input: SendPurchaseOrderLposInput) {
 
   const resend = new Resend(apiKey);
   const from = process.env.RESEND_FROM_EMAIL || "noreply@kibgroup.com";
-  const currency = process.env.LPO_CURRENCY || "NGN";
 
   const results: Array<{
     supplierId: string;
@@ -494,7 +493,6 @@ export async function sendPurchaseOrderLpos(input: SendPurchaseOrderLposInput) {
           sku: line.sku,
           quantity: line.quantity,
           unitOfMeasure: line.unitOfMeasure,
-          unitCost: line.unitCost,
         })),
       });
 
@@ -506,8 +504,7 @@ export async function sendPurchaseOrderLpos(input: SendPurchaseOrderLposInput) {
           <div style="font-family:Arial,sans-serif;color:#171717;line-height:1.5">
             <p>Dear ${supplier.contactPerson || supplier.name},</p>
             <p>Please find attached our Local Purchase Order <strong>${lpoNumber}</strong>
-            covering ${group.lines.length} item(s) totalling
-            <strong>${new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(group.total)}</strong>.</p>
+            covering ${group.lines.length} item(s).</p>
             <p>Kindly acknowledge receipt and confirm the delivery date.</p>
             <p>Regards,<br/>${process.env.COMPANY_NAME || "KIB FOODS GROUP"} Procurement</p>
           </div>

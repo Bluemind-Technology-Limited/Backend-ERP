@@ -294,8 +294,10 @@ router.get("/finished-goods/daily", requirePermission("inventory", "read"), asyn
     if (!finishedMaterials.length) return res.json({ products: [] });
 
     const materialIds = finishedMaterials.map((m) => m.id);
+    // Finished output from the production station carries no batch lot (the
+    // grinding batch number is the identity), so those rows are included too.
     const transactions = await prisma.inventoryTransaction.findMany({
-      where: { materialId: { in: materialIds }, batchLotId: { not: null } },
+      where: { materialId: { in: materialIds } },
       select: {
         materialId: true,
         batchLotId: true,
@@ -339,7 +341,7 @@ router.get("/finished-goods/daily", requirePermission("inventory", "read"), asyn
     const orderMap = new Map(prodOrders.map((o) => [o.finishedBatchId, o.orderNumber]));
 
     type Line = {
-      batchLotId: string;
+      batchLotId: string | null;
       batchNumber: string;
       batchStatus: string;
       manufacturingDate: Date | null;
@@ -373,8 +375,8 @@ router.get("/finished-goods/daily", requirePermission("inventory", "read"), asyn
         >();
 
         for (const tx of txs) {
-          const batchLotId = tx.batchLotId as string;
-          const key = balanceKey(batchLotId, tx.warehouseId);
+          const balanceLot = tx.batchLotId ?? 'unbatched';
+          const key = balanceKey(balanceLot, tx.warehouseId);
           const qty = Number(tx.quantity);
           balances.set(key, (balances.get(key) ?? 0) + qty);
 
@@ -408,19 +410,20 @@ router.get("/finished-goods/daily", requirePermission("inventory", "read"), asyn
             net,
             closingBalance: running,
             lines: [...day.lines.entries()].map(([key, line]) => {
-              const [batchLotId, warehouseId] = key.split("|");
-              const batch = batchMap.get(batchLotId);
+              const [batchKey, warehouseId] = key.split("|");
+              const batchLotId = batchKey === 'unbatched' ? null : batchKey;
+              const batch = batchLotId ? batchMap.get(batchLotId) : undefined;
               const warehouse = warehouseMap.get(warehouseId);
               return {
                 batchLotId,
-                batchNumber: batch?.batchNumber ?? "—",
-                batchStatus: batch?.status ?? "—",
+                batchNumber: batch?.batchNumber ?? 'Unbatched',
+                batchStatus: batch?.status ?? '—',
                 manufacturingDate: batch?.manufacturingDate ?? null,
                 expiryDate: batch?.expiryDate ?? null,
                 warehouseId,
                 warehouseName: warehouse?.name ?? "—",
                 warehouseCode: warehouse?.code ?? "",
-                orderNumber: orderMap.get(batchLotId) ?? null,
+                orderNumber: batchLotId ? orderMap.get(batchLotId) ?? null : null,
                 qtyIn: line.qtyIn,
                 qtyOut: line.qtyOut,
                 onHand: balances.get(key) ?? 0,
@@ -432,19 +435,20 @@ router.get("/finished-goods/daily", requirePermission("inventory", "read"), asyn
         const currentBatches: Line[] = [...balances.entries()]
           .filter(([, qty]) => Math.abs(qty) > 0.00001)
           .map(([key, qty]) => {
-            const [batchLotId, warehouseId] = key.split("|");
-            const batch = batchMap.get(batchLotId);
+            const [batchKey, warehouseId] = key.split("|");
+            const batchLotId = batchKey === 'unbatched' ? null : batchKey;
+            const batch = batchLotId ? batchMap.get(batchLotId) : undefined;
             const warehouse = warehouseMap.get(warehouseId);
             return {
               batchLotId,
-              batchNumber: batch?.batchNumber ?? "—",
-              batchStatus: batch?.status ?? "—",
+              batchNumber: batch?.batchNumber ?? 'Unbatched',
+              batchStatus: batch?.status ?? '—',
               manufacturingDate: batch?.manufacturingDate ?? null,
               expiryDate: batch?.expiryDate ?? null,
               warehouseId,
               warehouseName: warehouse?.name ?? "—",
               warehouseCode: warehouse?.code ?? "",
-              orderNumber: orderMap.get(batchLotId) ?? null,
+              orderNumber: batchLotId ? orderMap.get(batchLotId) ?? null : null,
               qtyIn: 0,
               qtyOut: 0,
               onHand: qty,

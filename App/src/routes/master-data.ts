@@ -64,9 +64,14 @@ async function getMaterialUsage(materialId: string) {
 // Warehouses
 // ---------------------------------------------------------------------------
 
-router.get("/warehouses", requirePermission("master_data", "read"), async (_req: Request, res: Response) => {
+router.get("/warehouses", requirePermission("master_data", "read"), async (req: Request, res: Response) => {
   try {
+    const identifier = typeof req.query.identifier === "string" ? req.query.identifier.toUpperCase() : undefined;
+    if (identifier && !["MATERIAL", "FINISHED"].includes(identifier)) {
+      return res.status(400).json({ error: "identifier must be MATERIAL or FINISHED" });
+    }
     const warehouses = await prisma.warehouse.findMany({
+      where: identifier ? { identifier } : undefined,
       orderBy: { createdAt: "asc" },
       include: {
         zones: { include: { bins: true }, orderBy: { name: "asc" } },
@@ -80,12 +85,16 @@ router.get("/warehouses", requirePermission("master_data", "read"), async (_req:
 
 router.post("/warehouses", requirePermission("master_data", "create"), async (req: Request, res: Response) => {
   try {
-    const { name, code, address, status } = req.body;
+    const { name, code, address, identifier, status } = req.body;
     if (!name || !code) {
       return res.status(400).json({ error: "name and code are required" });
     }
+    const holds = String(identifier ?? "MATERIAL").toUpperCase();
+    if (!["MATERIAL", "FINISHED"].includes(holds)) {
+      return res.status(400).json({ error: "identifier must be MATERIAL or FINISHED" });
+    }
     const warehouse = await prisma.warehouse.create({
-      data: { name, code, address, status: status ?? "ACTIVE" },
+      data: { name, code, address, identifier: holds, status: status ?? "ACTIVE" },
     });
     res.status(201).json({ warehouse });
   } catch (error: any) {
@@ -97,10 +106,17 @@ router.post("/warehouses", requirePermission("master_data", "create"), async (re
 
 router.patch("/warehouses/:id", requirePermission("master_data", "update"), async (req: Request, res: Response) => {
   try {
-    const { name, address, status } = req.body;
+    const { name, address, identifier, status } = req.body;
+    let holds: string | undefined;
+    if (identifier !== undefined) {
+      holds = String(identifier).toUpperCase();
+      if (!["MATERIAL", "FINISHED"].includes(holds)) {
+        return res.status(400).json({ error: "identifier must be MATERIAL or FINISHED" });
+      }
+    }
     const warehouse = await prisma.warehouse.update({
       where: { id: req.params.id },
-      data: { name, address, status },
+      data: { name, address, ...(holds ? { identifier: holds } : {}), status },
     });
     res.json({ warehouse });
   } catch (error) {

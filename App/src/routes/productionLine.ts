@@ -310,6 +310,7 @@ router.post(
         remainders,
         inputs,
         machineId,
+        machineIds,
         batchNumber,
         grindingBatchNumber,
         mixUnits,
@@ -350,6 +351,7 @@ router.post(
             }))
           : undefined,
         machineId: machineId ?? null,
+        machineIds: Array.isArray(machineIds) ? machineIds.map(String) : undefined,
         batchNumber: batchNumber ?? null,
         grindingBatchNumber: grindingBatchNumber ?? null,
         mixUnits: mixUnits === undefined ? undefined : Number(mixUnits),
@@ -381,6 +383,7 @@ router.post(
   async (req: Request, res: Response) => {
     try {
       const {
+        receivedQuantity,
         achievedQuantity,
         remainderQuantity,
         carryoverUsedQuantity,
@@ -399,6 +402,8 @@ router.post(
       const plan = await productionLineService.submitFinishingRecord({
         planId: req.params.planId,
         planItemId: req.params.itemId,
+        receivedQuantity:
+          receivedQuantity === undefined ? undefined : Number(receivedQuantity),
         achievedQuantity: Number(achievedQuantity),
         remainderQuantity:
           remainderQuantity === undefined ? undefined : Number(remainderQuantity),
@@ -447,6 +452,28 @@ router.post(
     }
   }
 );
+
+/**
+ * GET /production-line/records?stage=GRINDING|FINISHING&limit=100
+ * Recorded stage work — the station history panel.
+ */
+router.get("/records", requirePermission("production", "read"), async (req: Request, res: Response) => {
+  try {
+    const stage = String(req.query.stage || "").toUpperCase();
+    if (!["GRINDING", "FINISHING"].includes(stage)) {
+      return res.status(400).json({ error: "stage must be GRINDING or FINISHING" });
+    }
+    const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 100;
+    const records = await productionLineService.getStageRecordHistory(
+      stage as "GRINDING" | "FINISHING",
+      Number.isFinite(limit) ? limit : 100
+    );
+    res.json({ records });
+  } catch (error: any) {
+    console.error("GET /production-line/records error:", error);
+    sendError(res, error, "Failed to load station history");
+  }
+});
 
 /**
  * PATCH /production-line/stage-records/:id/status

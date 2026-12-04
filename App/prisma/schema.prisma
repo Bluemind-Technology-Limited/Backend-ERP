@@ -341,6 +341,9 @@ model Warehouse {
   name      String
   code      String       @unique
   address   String?
+  /// What the warehouse holds: MATERIAL (raw/packaging stock) or FINISHED
+  /// (finished goods). Station receiving screens filter on this.
+  identifier String      @default("MATERIAL")
   status    RecordStatus @default(ACTIVE)
   createdAt DateTime     @default(now()) @map("created_at")
 
@@ -1091,6 +1094,9 @@ model ProductionStageRecord {
   /// start is derived from `batchesProcessed` (one serial per batch ground).
   grindingBatchNumber   Int?                  @unique @map("grinding_batch_number")
   machineId             String?               @map("machine_id")
+  /// Every machine that contributed to this record. `machineId` keeps the first
+  /// one as the primary so machine-level reports keep working unchanged.
+  machineIds            String[]              @default([]) @map("machine_ids")
   warehouseId           String?               @map("warehouse_id")
   finishedBatchLotId    String?               @map("finished_batch_lot_id")
   returnedTransactionId String?               @map("returned_transaction_id")
