@@ -14,6 +14,7 @@ import stockEmailRouter from "./stock-email.js";
 import supervisorProductionRouter from "./supervisorProduction.js";
 import qualityApprovalRouter from "./qualityApproval.js";
 import machinesRouter from "./machines.js";
+import rolesRouter from "./roles.js";
 import productionLineRouter from "./productionLine.js";
 import traceabilityRouter from "./traceability.js";
 
@@ -31,6 +32,7 @@ router.use("/supervisor", supervisorProductionRouter);
 router.use("/qa", qaRouter);
 router.use("/quality", qualityApprovalRouter);
 router.use("/machines", machinesRouter);
+router.use("/roles", rolesRouter);
 router.use("/notifications", notificationsRouter);
 router.use("/reports", reportsRouter);
 router.use("/qstash", qstashRouter);

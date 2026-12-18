@@ -862,6 +862,7 @@ router.post("/weight-checks", requirePermission("qa", "create"), async (req: Req
 
 const labTestInclude = {
   product: { select: { id: true, name: true, sku: true, unitOfMeasure: true, type: true } },
+  batchLot: { select: { id: true, batchNumber: true, lotCode: true, status: true } },
   recordedBy: { select: { id: true, fullName: true, role: true } },
 } as const;
 
@@ -903,7 +904,7 @@ router.get("/lab-tests", requirePermission("qa", "read"), async (req: Request, r
  */
 router.post("/lab-tests", requirePermission("qa", "create"), async (req: Request, res: Response) => {
   try {
-    const { productId, moisture, bacteriaCfu, fungalCfu, verdict } = req.body ?? {};
+    const { productId, batchLotId, moisture, bacteriaCfu, fungalCfu, verdict } = req.body ?? {};
 
     if (!productId) {
       return res.status(400).json({ error: "Product is required" });
@@ -939,9 +940,29 @@ router.post("/lab-tests", requirePermission("qa", "create"), async (req: Request
       return res.status(400).json({ error: "Lab tests are recorded against raw materials or finished products" });
     }
 
+    // Raw materials must be tied to the batch lot that was sampled.
+    let resolvedBatchLotId: string | null = null;
+    if (product.type === "RAW") {
+      if (!batchLotId) {
+        return res.status(400).json({ error: "Select the batch lot for this raw material" });
+      }
+      const batchLot = await prisma.batchLot.findUnique({
+        where: { id: String(batchLotId) },
+        select: { id: true, materialId: true },
+      });
+      if (!batchLot) return res.status(400).json({ error: "Batch lot not found" });
+      if (batchLot.materialId !== product.id) {
+        return res.status(400).json({ error: "That batch lot does not belong to the selected raw material" });
+      }
+      resolvedBatchLotId = batchLot.id;
+    } else if (batchLotId) {
+      resolvedBatchLotId = String(batchLotId);
+    }
+
     const record = await prisma.labTest.create({
       data: {
         productId: product.id,
+        batchLotId: resolvedBatchLotId,
         recordedById: req.user!.id,
         moisture: moistureValue,
         bacteriaCfu: bacteria,
@@ -951,15 +972,17 @@ router.post("/lab-tests", requirePermission("qa", "create"), async (req: Request
       include: labTestInclude,
     });
 
+    const batchLabel = record.batchLot?.lotCode ?? record.batchLot?.batchNumber;
     await logActivity({
       userId: req.user!.id,
       activityType: "CREATE",
       module: "qa",
-      description: `Lab test recorded · ${record.product.name} · moisture ${Number(record.moisture)}% · bacteria ${record.bacteriaCfu} CFU · fungal ${record.fungalCfu} CFU · ${record.verdict}`,
+      description: `Lab test recorded · ${record.product.name}${batchLabel ? ` (${batchLabel})` : ""} · moisture ${Number(record.moisture)}% · bacteria ${record.bacteriaCfu} CFU · fungal ${record.fungalCfu} CFU · ${record.verdict}`,
       entityType: "LabTest",
       entityId: record.id,
       details: {
         productId: record.productId,
+        batchLotId: record.batchLotId,
         moisture: Number(record.moisture),
         bacteriaCfu: record.bacteriaCfu,
         fungalCfu: record.fungalCfu,

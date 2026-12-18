@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { requireAuth } from "../middleware/auth.js";
-import { requirePermission, requireRole } from "../middleware/rbac.js";
+import { requirePermission } from "../middleware/rbac.js";
 import { prisma } from "../lib/db.js";
 import * as qualityApprovalService from "../services/qualityApprovalService.js";
 import * as quantityAdjustmentService from "../services/quantityAdjustmentService.js";
@@ -723,7 +723,6 @@ router.post(
   "/quantity-adjustments/:id/approve",
   requireAuth,
   requirePermission("qa", "approve"),
-  requireRole("HEAD_OF_QC", "SUPER_ADMIN"),
   async (req: Request, res: Response) => {
     try {
       const result = await quantityAdjustmentService.approveQuantityAdjustment(
@@ -745,7 +744,6 @@ router.post(
   "/quantity-adjustments/:id/reject",
   requireAuth,
   requirePermission("qa", "approve"),
-  requireRole("HEAD_OF_QC", "SUPER_ADMIN"),
   async (req: Request, res: Response) => {
     try {
       const { rejectionReason } = req.body;

@@ -14,19 +14,8 @@ datasource db {
 // Enums
 // ---------------------------------------------------------------------------
 
-enum UserRole {
-  SUPER_ADMIN // full access, manages admins & high-value approvals
-  EXECUTIVE_ADMIN // dashboards, KPIs, approves high-value adjustments
-  STORE_OFFICER // requisitions, GRN receiving, issues to production, transfers
-  PRODUCTION_MANAGER // BOMs, production orders, machines/staff allocation
-  PRODUCTION_SUPERVISOR // views plans, allocates batches to machines, reconciles daily output
-  GRINDING_SUPERVISOR // runs the grinding station: batch throughput, actual output, input remainders
-  PROCUREMENT_OFFICER // suppliers, requisition -> purchase orders
-  QC // quality checks on consignments/batches, proposes quantity changes
-  HEAD_OF_QC // approves QC quantity changes, owns the QA report
-  OPERATOR // operates machines, logs breakdowns, records performance
-  TECHNICIAN // maintains machines, manages spare parts, resolves breakdowns
-}
+// Roles are dynamic (see `roles` table) — stored on users/role_permissions as
+// the role key string, so admins can create new roles at runtime.
 
 enum MaterialType {
   RAW
@@ -223,7 +212,8 @@ model User {
   username     String   @unique
   passwordHash String   @map("password_hash")
   fullName     String   @map("full_name")
-  role         UserRole
+  /// Role key (see `roles.key`). Dynamic, so admins can add new roles.
+  role         String
   phoneNumber  String?  @map("phone_number")
   avatarUrl    String?  @map("avatar_url")
   isActive     Boolean  @default(true) @map("is_active")
@@ -272,7 +262,7 @@ model User {
 
 model RolePermission {
   id         String   @id @default(uuid())
-  role       UserRole
+  role       String
   module     String // e.g. "inventory", "procurement", "production", "qa", "reports"
   canCreate  Boolean  @default(false) @map("can_create")
   canRead    Boolean  @default(true) @map("can_read")
@@ -283,6 +273,31 @@ model RolePermission {
 
   @@unique([role, module])
   @@map("role_permissions")
+}
+
+/// Admin-managed roles. `key` is what users/permissions reference.
+model Role {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  name        String
+  description String?
+  /// Built-in roles cannot be deleted (but their permissions are editable).
+  isSystem    Boolean  @default(false) @map("is_system")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("roles")
+}
+
+/// Which pages/options (view ids) a role may open — drives sidebar + guards.
+model RoleView {
+  id     String @id @default(uuid())
+  role   String
+  viewId String @map("view_id")
+
+  @@unique([role, viewId])
+  @@index([role])
+  @@map("role_views")
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +492,7 @@ model BatchLot {
   grindingInputs        ProductionGrindingInput[]
   planItems             ProductionPlanItem[]       @relation("plan_item_batch")
   stageRecords          ProductionStageRecord[]    @relation("stage_batch")
+  labTests              LabTest[]                  @relation("lab_test_batch")
 
   @@unique([materialId, batchNumber])
   @@index([vendorCode])
@@ -819,6 +835,8 @@ model WeightCheck {
 model LabTest {
   id           String   @id @default(uuid())
   productId    String   @map("product_id")
+  /// Batch lot sampled when testing a raw material.
+  batchLotId   String?  @map("batch_lot_id")
   recordedById String   @map("recorded_by_id")
   /// Moisture content as a percentage (e.g. 5.2 = 5.2%).
   moisture     Decimal  @db.Decimal(8, 3)
@@ -831,8 +849,9 @@ model LabTest {
   recordedAt   DateTime @default(now()) @map("recorded_at")
   createdAt    DateTime @default(now()) @map("created_at")
 
-  product    Material @relation("lab_test_product", fields: [productId], references: [id])
-  recordedBy User     @relation("lab_test_recorder", fields: [recordedById], references: [id])
+  product    Material  @relation("lab_test_product", fields: [productId], references: [id])
+  batchLot   BatchLot? @relation("lab_test_batch", fields: [batchLotId], references: [id])
+  recordedBy User      @relation("lab_test_recorder", fields: [recordedById], references: [id])
 
   @@index([recordedAt])
   @@index([productId, recordedAt])

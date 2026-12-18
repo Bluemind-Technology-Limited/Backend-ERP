@@ -10,15 +10,53 @@ import {
   PasswordResetError,
 } from "../services/passwordReset.js";
 import { sendWelcomeEmail } from "../services/welcomeEmail.js";
+import { ALL_VIEW_IDS, PERMISSION_MODULE_KEYS } from "../lib/accessCatalog.js";
 
 const router: Router = Router();
 
 /**
- * GET /auth/me — returns the authenticated user (from JWT via requireAuth).
+ * Effective permissions for a role: visible pages (views) + module actions.
+ * Super Admin always has everything, regardless of stored rows.
  */
-router.get("/me", requireAuth, (req: Request, res: Response) => {
-  // req.user was loaded by requireAuth
-  res.json({ user: req.user });
+async function permissionsForRole(roleKey: string) {
+  if (roleKey === "SUPER_ADMIN") {
+    const modules: Record<string, Record<string, boolean>> = {};
+    for (const moduleKey of PERMISSION_MODULE_KEYS) {
+      modules[moduleKey] = { canCreate: true, canRead: true, canUpdate: true, canDelete: true, canApprove: true };
+    }
+    return { views: ALL_VIEW_IDS, modules };
+  }
+
+  const [views, perms] = await Promise.all([
+    prisma.roleView.findMany({ where: { role: roleKey }, select: { viewId: true } }),
+    prisma.rolePermission.findMany({ where: { role: roleKey } }),
+  ]);
+
+  const modules: Record<string, Record<string, boolean>> = {};
+  for (const p of perms) {
+    modules[p.module] = {
+      canCreate: p.canCreate,
+      canRead: p.canRead,
+      canUpdate: p.canUpdate,
+      canDelete: p.canDelete,
+      canApprove: p.canApprove,
+    };
+  }
+  return { views: views.map((v) => v.viewId), modules };
+}
+
+/**
+ * GET /auth/me — returns the authenticated user (from JWT via requireAuth)
+ * plus the role's effective permissions (views + module actions).
+ */
+router.get("/me", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const permissions = await permissionsForRole(req.user!.role);
+    res.json({ user: req.user, permissions });
+  } catch (error: any) {
+    console.error("GET /auth/me error:", error);
+    res.status(500).json({ error: error?.message || "Failed to load permissions" });
+  }
 });
 
 /**
@@ -60,6 +98,10 @@ router.post("/users", requireAuth, requirePermission("admin", "create"), async (
     if (!firstName || !lastName || !email || !role) {
       return res.status(400).json({ error: "firstName, lastName, email and role are required" });
     }
+    const roleDef = await prisma.role.findUnique({ where: { key: role }, select: { key: true } });
+    if (!roleDef) {
+      return res.status(400).json({ error: `Unknown role "${role}"` });
+    }
     const fullName = `${firstName} ${lastName}`.trim();
 
     const supabaseUrl = process.env.SUPABASE_URL;
@@ -95,7 +137,7 @@ router.post("/users", requireAuth, requirePermission("admin", "create"), async (
         username: email.split("@")[0],
         passwordHash: "managed-by-supabase-auth",
         fullName,
-        role: role as never,
+        role: roleDef.key,
       },
       select: { id: true, email: true, username: true, fullName: true, role: true, isActive: true, createdAt: true },
     });
@@ -133,13 +175,20 @@ router.put("/users/:id", requireAuth, requirePermission("admin", "update"), asyn
       return res.status(400).json({ error: "firstName and lastName are required" });
     }
 
+    if (role) {
+      const roleDef = await prisma.role.findUnique({ where: { key: role }, select: { key: true } });
+      if (!roleDef) {
+        return res.status(400).json({ error: `Unknown role "${role}"` });
+      }
+    }
+
     const fullName = `${firstName} ${lastName}`.trim();
 
     const profile = await prisma.user.update({
       where: { id },
       data: {
         fullName,
-        role: role as never,
+        ...(role ? { role } : {}),
       },
       select: {
         id: true,
