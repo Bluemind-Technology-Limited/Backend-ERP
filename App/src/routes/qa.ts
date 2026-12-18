@@ -861,7 +861,7 @@ router.post("/weight-checks", requirePermission("qa", "create"), async (req: Req
 // ---------------------------------------------------------------------------
 
 const labTestInclude = {
-  product: { select: { id: true, name: true, sku: true, unitOfMeasure: true } },
+  product: { select: { id: true, name: true, sku: true, unitOfMeasure: true, type: true } },
   recordedBy: { select: { id: true, fullName: true, role: true } },
 } as const;
 
@@ -935,8 +935,8 @@ router.post("/lab-tests", requirePermission("qa", "create"), async (req: Request
       select: { id: true, type: true },
     });
     if (!product) return res.status(400).json({ error: "Product not found" });
-    if (product.type !== "FINISHED") {
-      return res.status(400).json({ error: "Lab tests are recorded against finished products" });
+    if (product.type !== "FINISHED" && product.type !== "RAW") {
+      return res.status(400).json({ error: "Lab tests are recorded against raw materials or finished products" });
     }
 
     const record = await prisma.labTest.create({
