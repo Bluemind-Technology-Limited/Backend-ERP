@@ -680,4 +680,180 @@ router.delete(
   }
 );
 
+// ---------------------------------------------------------------------------
+// QA Weight Checks — fill-weight verification samples
+// ---------------------------------------------------------------------------
+
+const WEIGHT_UNITS = new Set(["KG", "G"]);
+const SAMPLE_TYPES = new Set(["PIECE", "PACK"]);
+
+/** 8AM–12PM is the 1st half check; 12PM–5PM (and after) is the 2nd. */
+function halfFor(date: Date): "FIRST" | "SECOND" {
+  return date.getHours() < 12 ? "FIRST" : "SECOND";
+}
+
+function weightLabel(weight: unknown, unit: string) {
+  const n = Number(weight);
+  const pretty = Number.isInteger(n) ? n.toLocaleString() : n.toLocaleString(undefined, { maximumFractionDigits: 3 });
+  return `${pretty} ${unit === "KG" ? "kg" : "g"}`;
+}
+
+const weightCheckInclude = {
+  product: { select: { id: true, name: true, sku: true, unitOfMeasure: true } },
+  machine: { select: { id: true, name: true, code: true } },
+  recordedBy: { select: { id: true, fullName: true, role: true } },
+} as const;
+
+/**
+ * GET /qa/weight-checks — recorded fill-weight samples, newest first.
+ * Optional filters: date=YYYY-MM-DD, productId, machineId.
+ */
+router.get("/weight-checks", requirePermission("qa", "read"), async (req: Request, res: Response) => {
+  try {
+    const { date, productId, machineId } = req.query;
+    const where: any = {};
+    if (productId) where.productId = String(productId);
+    if (machineId) where.machineId = String(machineId);
+    if (date) {
+      const start = new Date(`${String(date)}T00:00:00`);
+      if (!Number.isNaN(start.getTime())) {
+        const end = new Date(start);
+        end.setHours(23, 59, 59, 999);
+        where.recordedAt = { gte: start, lte: end };
+      }
+    }
+
+    const records = await prisma.weightCheck.findMany({
+      where,
+      orderBy: { recordedAt: "desc" },
+      take: 500,
+      include: weightCheckInclude,
+    });
+
+    res.json({ records });
+  } catch (error: any) {
+    console.error("GET /qa/weight-checks error:", error);
+    res.status(500).json({ error: error?.message || "Failed to load weight checks" });
+  }
+});
+
+/**
+ * POST /qa/weight-checks — record one or more fill-weight samples.
+ *
+ * Accepts `weights: [{ weight, weightUnit }]` (or a single `weight` /
+ * `weightUnit`); each sample becomes its own check record for the product +
+ * machine + half of the day, numbered sequentially. The recorder and the
+ * timestamp are captured server-side.
+ */
+router.post("/weight-checks", requirePermission("qa", "create"), async (req: Request, res: Response) => {
+  try {
+    const { productId, machineId, sampleType, weights, weight, weightUnit, notes } = req.body ?? {};
+
+    if (!productId || !machineId) {
+      return res.status(400).json({ error: "Product and machine are required" });
+    }
+
+    const sample = String(sampleType ?? "PIECE").toUpperCase();
+    if (!SAMPLE_TYPES.has(sample)) {
+      return res.status(400).json({ error: "Sample type must be PIECE or PACK" });
+    }
+
+    const rawWeights: Array<{ weight?: unknown; weightUnit?: unknown }> = Array.isArray(weights)
+      ? weights
+      : [{ weight, weightUnit }];
+
+    if (rawWeights.length === 0) {
+      return res.status(400).json({ error: "Add at least one weight" });
+    }
+
+    const cleanWeights: Array<{ value: number; unit: string }> = [];
+    for (let i = 0; i < rawWeights.length; i++) {
+      const entry = rawWeights[i] ?? {};
+      const unit = String(entry.weightUnit ?? "G").toUpperCase();
+      if (!WEIGHT_UNITS.has(unit)) {
+        return res.status(400).json({ error: `Weight ${i + 1}: unit must be KG or G` });
+      }
+      const value = Number(entry.weight);
+      if (!Number.isFinite(value) || value <= 0) {
+        return res.status(400).json({ error: `Weight ${i + 1} must be greater than zero` });
+      }
+      cleanWeights.push({ value, unit });
+    }
+
+    const [product, machine] = await Promise.all([
+      prisma.material.findUnique({ where: { id: String(productId) }, select: { id: true, type: true } }),
+      prisma.machine.findUnique({ where: { id: String(machineId) }, select: { id: true } }),
+    ]);
+
+    if (!product) return res.status(400).json({ error: "Product not found" });
+    if (product.type !== "FINISHED") {
+      return res.status(400).json({ error: "Weight checks are recorded against finished products" });
+    }
+    if (!machine) return res.status(400).json({ error: "Machine not found" });
+
+    const when = new Date();
+    const half = halfFor(when);
+    const dayStart = new Date(when);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(when);
+    dayEnd.setHours(23, 59, 59, 999);
+
+    // Sequence of the check within this product + machine + half of the day.
+    const priorChecks = await prisma.weightCheck.count({
+      where: {
+        productId: product.id,
+        machineId: machine.id,
+        half,
+        recordedAt: { gte: dayStart, lte: dayEnd },
+      },
+    });
+
+    const cleanNotes = typeof notes === "string" && notes.trim() ? notes.trim() : null;
+
+    const records = await prisma.$transaction(
+      cleanWeights.map((entry, i) =>
+        prisma.weightCheck.create({
+          data: {
+            productId: product.id,
+            machineId: machine.id,
+            recordedById: req.user!.id,
+            sampleType: sample,
+            weight: entry.value,
+            weightUnit: entry.unit,
+            half,
+            checkNumber: priorChecks + i + 1,
+            notes: cleanNotes,
+          },
+          include: weightCheckInclude,
+        })
+      )
+    );
+
+    for (const record of records) {
+      await logActivity({
+        userId: req.user!.id,
+        activityType: "CREATE",
+        module: "qa",
+        description: `Weight check recorded · ${record.product.name} · ${record.machine.name} · ${weightLabel(record.weight, record.weightUnit)}`,
+        entityType: "WeightCheck",
+        entityId: record.id,
+        details: {
+          productId: record.productId,
+          machineId: record.machineId,
+          sampleType: record.sampleType,
+          weight: Number(record.weight),
+          weightUnit: record.weightUnit,
+          half: record.half,
+          checkNumber: record.checkNumber,
+        },
+      });
+    }
+
+    res.status(201).json({ records, record: records[records.length - 1] });
+  } catch (error: any) {
+    console.error("POST /qa/weight-checks error:", error);
+    res.status(500).json({ error: error?.message || "Failed to record weight check" });
+  }
+});
+
 export default router;

@@ -264,6 +264,7 @@ model User {
   staffAssignments             StaffAssignment[]
   costAuditsCreated            CostAudit[]                     @relation("cost_changed_by")
   costAuditsApproved           CostAudit[]                     @relation("cost_approved_by")
+  weightChecks                 WeightCheck[]                   @relation("weight_check_recorder")
 
   @@map("users")
 }
@@ -332,6 +333,7 @@ model Material {
   consignmentItems          ConsignmentItem[]          @relation("consignment_items")
   quantityAdjustments       QuantityAdjustment[]
   grindingInputs            ProductionGrindingInput[]
+  weightChecks              WeightCheck[]             @relation("weight_check_product")
 
   @@map("materials")
 }
@@ -769,12 +771,46 @@ model Machine {
   staffAssignments StaffAssignment[]
   targets          MachineTarget[]
   stageRecords     ProductionStageRecord[]
+  weightChecks     WeightCheck[]            @relation("weight_check_machine")
 
   @@index([status])
   @@index([categoryId])
   @@index([departmentId])
   @@index([locationId])
   @@map("machines")
+}
+
+/// Fill-weight verification sample recorded by QA.
+///
+/// Mirrors the paper "Fill Weight Verification Table": every recording carries
+/// the recorder, product, machine and timestamp, and belongs to the 1st
+/// (8AM–12PM) or 2nd (12PM–5PM) half check of that day.
+model WeightCheck {
+  id           String   @id @default(uuid())
+  productId    String   @map("product_id")
+  machineId    String   @map("machine_id")
+  recordedById String   @map("recorded_by_id")
+  /// PIECE = one single item weighed; PACK = a whole pack/carton weighed.
+  sampleType   String   @map("sample_type")
+  weight       Decimal  @db.Decimal(15, 4)
+  /// KG or G.
+  weightUnit   String   @map("weight_unit")
+  /// FIRST (8AM–12PM) or SECOND (12PM–5PM), derived from recordedAt.
+  half         String
+  /// Sequence of the check within that half (1st, 2nd, 3rd …).
+  checkNumber  Int      @map("check_number")
+  notes        String?
+  recordedAt   DateTime @default(now()) @map("recorded_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  product    Material @relation("weight_check_product", fields: [productId], references: [id])
+  machine    Machine  @relation("weight_check_machine", fields: [machineId], references: [id])
+  recordedBy User     @relation("weight_check_recorder", fields: [recordedById], references: [id])
+
+  @@index([recordedAt])
+  @@index([productId, recordedAt])
+  @@index([machineId, recordedAt])
+  @@map("weight_checks")
 }
 
 /// Dated performance targets for a machine (output per shift, waste and accuracy
