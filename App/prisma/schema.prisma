@@ -265,6 +265,7 @@ model User {
   costAuditsCreated            CostAudit[]                     @relation("cost_changed_by")
   costAuditsApproved           CostAudit[]                     @relation("cost_approved_by")
   weightChecks                 WeightCheck[]                   @relation("weight_check_recorder")
+  labTests                     LabTest[]                       @relation("lab_test_recorder")
 
   @@map("users")
 }
@@ -334,6 +335,7 @@ model Material {
   quantityAdjustments       QuantityAdjustment[]
   grindingInputs            ProductionGrindingInput[]
   weightChecks              WeightCheck[]             @relation("weight_check_product")
+  labTests                  LabTest[]                 @relation("lab_test_product")
 
   @@map("materials")
 }
@@ -811,6 +813,30 @@ model WeightCheck {
   @@index([productId, recordedAt])
   @@index([machineId, recordedAt])
   @@map("weight_checks")
+}
+
+/// Quality lab analysis result recorded by QA for a finished product.
+model LabTest {
+  id           String   @id @default(uuid())
+  productId    String   @map("product_id")
+  recordedById String   @map("recorded_by_id")
+  /// Moisture content as a percentage (e.g. 5.2 = 5.2%).
+  moisture     Decimal  @db.Decimal(8, 3)
+  /// Bacterial isolate count in CFU (free text, e.g. "100", "<10", "TNTC").
+  bacteriaCfu  String   @map("bacteria_cfu")
+  /// Fungal isolate count in CFU (free text).
+  fungalCfu    String   @map("fungal_cfu")
+  /// Free-text verdict / comment from the lab.
+  verdict      String
+  recordedAt   DateTime @default(now()) @map("recorded_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  product    Material @relation("lab_test_product", fields: [productId], references: [id])
+  recordedBy User     @relation("lab_test_recorder", fields: [recordedById], references: [id])
+
+  @@index([recordedAt])
+  @@index([productId, recordedAt])
+  @@map("lab_tests")
 }
 
 /// Dated performance targets for a machine (output per shift, waste and accuracy

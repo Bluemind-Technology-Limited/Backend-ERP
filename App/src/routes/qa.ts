@@ -856,4 +856,122 @@ router.post("/weight-checks", requirePermission("qa", "create"), async (req: Req
   }
 });
 
+// ---------------------------------------------------------------------------
+// QA Lab Tests — quality lab analysis results (moisture / CFU counts)
+// ---------------------------------------------------------------------------
+
+const labTestInclude = {
+  product: { select: { id: true, name: true, sku: true, unitOfMeasure: true } },
+  recordedBy: { select: { id: true, fullName: true, role: true } },
+} as const;
+
+/**
+ * GET /qa/lab-tests — recorded lab test results, newest first.
+ * Optional filters: date=YYYY-MM-DD, productId.
+ */
+router.get("/lab-tests", requirePermission("qa", "read"), async (req: Request, res: Response) => {
+  try {
+    const { date, productId } = req.query;
+    const where: any = {};
+    if (productId) where.productId = String(productId);
+    if (date) {
+      const start = new Date(`${String(date)}T00:00:00`);
+      if (!Number.isNaN(start.getTime())) {
+        const end = new Date(start);
+        end.setHours(23, 59, 59, 999);
+        where.recordedAt = { gte: start, lte: end };
+      }
+    }
+
+    const records = await prisma.labTest.findMany({
+      where,
+      orderBy: { recordedAt: "desc" },
+      take: 500,
+      include: labTestInclude,
+    });
+
+    res.json({ records });
+  } catch (error: any) {
+    console.error("GET /qa/lab-tests error:", error);
+    res.status(500).json({ error: error?.message || "Failed to load lab tests" });
+  }
+});
+
+/**
+ * POST /qa/lab-tests — record one quality lab test result.
+ * The recorder and timestamp are captured server-side.
+ */
+router.post("/lab-tests", requirePermission("qa", "create"), async (req: Request, res: Response) => {
+  try {
+    const { productId, moisture, bacteriaCfu, fungalCfu, verdict } = req.body ?? {};
+
+    if (!productId) {
+      return res.status(400).json({ error: "Product is required" });
+    }
+
+    const moistureValue = Number(moisture);
+    if (!Number.isFinite(moistureValue) || moistureValue < 0 || moistureValue > 100) {
+      return res.status(400).json({ error: "Moisture must be between 0 and 100 percent" });
+    }
+
+    // Isolate counts are free text (e.g. "100", "<10", "TNTC").
+    const bacteria = bacteriaCfu !== null && bacteriaCfu !== undefined ? String(bacteriaCfu).trim() : "";
+    if (!bacteria) {
+      return res.status(400).json({ error: "Enter the bacteria isolate (CFU)" });
+    }
+
+    const fungal = fungalCfu !== null && fungalCfu !== undefined ? String(fungalCfu).trim() : "";
+    if (!fungal) {
+      return res.status(400).json({ error: "Enter the fungal isolate (CFU)" });
+    }
+
+    const verdictValue = typeof verdict === "string" ? verdict.trim() : "";
+    if (!verdictValue) {
+      return res.status(400).json({ error: "Verdict comment is required" });
+    }
+
+    const product = await prisma.material.findUnique({
+      where: { id: String(productId) },
+      select: { id: true, type: true },
+    });
+    if (!product) return res.status(400).json({ error: "Product not found" });
+    if (product.type !== "FINISHED") {
+      return res.status(400).json({ error: "Lab tests are recorded against finished products" });
+    }
+
+    const record = await prisma.labTest.create({
+      data: {
+        productId: product.id,
+        recordedById: req.user!.id,
+        moisture: moistureValue,
+        bacteriaCfu: bacteria,
+        fungalCfu: fungal,
+        verdict: verdictValue,
+      },
+      include: labTestInclude,
+    });
+
+    await logActivity({
+      userId: req.user!.id,
+      activityType: "CREATE",
+      module: "qa",
+      description: `Lab test recorded · ${record.product.name} · moisture ${Number(record.moisture)}% · bacteria ${record.bacteriaCfu} CFU · fungal ${record.fungalCfu} CFU · ${record.verdict}`,
+      entityType: "LabTest",
+      entityId: record.id,
+      details: {
+        productId: record.productId,
+        moisture: Number(record.moisture),
+        bacteriaCfu: record.bacteriaCfu,
+        fungalCfu: record.fungalCfu,
+        verdict: record.verdict,
+      },
+    });
+
+    res.status(201).json({ record });
+  } catch (error: any) {
+    console.error("POST /qa/lab-tests error:", error);
+    res.status(500).json({ error: error?.message || "Failed to record lab test" });
+  }
+});
+
 export default router;
