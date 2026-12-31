@@ -14,11 +14,12 @@ export type ActivityType =
   | 'EXPORT'
   | 'IMPORT';
 
-export type Module = 
-  | 'inventory' 
-  | 'procurement' 
-  | 'production' 
-  | 'qa' 
+export type Module =
+  | 'inventory'
+  | 'procurement'
+  | 'production'
+  | 'qa'
+  | 'appraisal'
   | 'audit' 
   | 'admin'
   | 'reports'

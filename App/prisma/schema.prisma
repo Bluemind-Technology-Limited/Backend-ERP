@@ -218,6 +218,14 @@ model User {
   avatarUrl    String?  @map("avatar_url")
   isActive     Boolean  @default(true) @map("is_active")
   hasSeenTour  Boolean  @default(false) @map("has_seen_tour")
+  // ---- Appraisal profile (managed by appraisal admins) ----------------------
+  jobTitle      String?  @map("job_title")
+  department    String?
+  managerId     String?  @map("manager_id")
+  monthlySalary Decimal? @map("monthly_salary") @db.Decimal(15, 2)
+  grade         String?
+  manager       User?    @relation("user_manager", fields: [managerId], references: [id], onDelete: SetNull)
+  reports       User[]   @relation("user_manager")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
@@ -256,6 +264,12 @@ model User {
   costAuditsApproved           CostAudit[]                     @relation("cost_approved_by")
   weightChecks                 WeightCheck[]                   @relation("weight_check_recorder")
   labTests                     LabTest[]                       @relation("lab_test_recorder")
+  appraisals                   Appraisal[]                     @relation("appraisal_employee")
+  appraisalsReviewed           Appraisal[]                     @relation("appraisal_reviewer")
+  appraisalsHrReviewed         Appraisal[]                     @relation("appraisal_hr_reviewer")
+  appraisalsCooActed           Appraisal[]                     @relation("appraisal_coo_actor")
+  appraisalsMeetings           Appraisal[]                     @relation("appraisal_meeting_by")
+  appraisalsMdApproved         Appraisal[]                     @relation("appraisal_md_approver")
 
   @@map("users")
 }
@@ -298,6 +312,174 @@ model RoleView {
   @@unique([role, viewId])
   @@index([role])
   @@map("role_views")
+}
+
+// ---------------------------------------------------------------------------
+// Appraisal / PAMS
+// ---------------------------------------------------------------------------
+
+model AppraisalCycle {
+  id          String    @id @default(uuid())
+  name        String
+  periodStart DateTime  @map("period_start")
+  periodEnd   DateTime  @map("period_end")
+  isActive    Boolean   @default(false) @map("is_active")
+  closedAt    DateTime? @map("closed_at")
+  closedById  String?   @map("closed_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  appraisals Appraisal[]
+
+  @@map("appraisal_cycles")
+}
+
+model Appraisal {
+  id                        String    @id @default(uuid())
+  cycleId                   String    @map("cycle_id")
+  employeeId                String    @map("employee_id")
+  /// draft | submitted | reviewed | hr_review | finalized | approved
+  status                    String    @default("draft")
+  selfOverallComment        String?   @map("self_overall_comment")
+  selfSubmittedAt           DateTime? @map("self_submitted_at")
+  managerOverallRating      Int?      @map("manager_overall_rating")
+  managerOverallComment     String?   @map("manager_overall_comment")
+  managerRecommendation     String?   @map("manager_recommendation")
+  managerRecommendationNote String?   @map("manager_recommendation_note")
+  weightedScore             Decimal?  @map("weighted_score") @db.Decimal(8, 2)
+  ratingTier                String?   @map("rating_tier")
+  bonusPct                  Decimal?  @map("bonus_pct") @db.Decimal(8, 2)
+  managerReviewerId         String?   @map("manager_reviewer_id")
+  managerReviewedAt         DateTime? @map("manager_reviewed_at")
+  hrReviewNote              String?   @map("hr_review_note")
+  hrReviewedAt              DateTime? @map("hr_reviewed_at")
+  hrReviewById              String?   @map("hr_review_by_id")
+  cooActionStatus           String?   @map("coo_action_status")
+  cooFinalAction            String?   @map("coo_final_action")
+  cooActionRationale        String?   @map("coo_action_rationale")
+  cooActionById             String?   @map("coo_action_by_id")
+  cooActionAt               DateTime? @map("coo_action_at")
+  meetingHeldAt             DateTime? @map("meeting_held_at")
+  meetingNotes              String?   @map("meeting_notes")
+  meetingManagerId          String?   @map("meeting_manager_id")
+  staffAcknowledgedAt       DateTime? @map("staff_acknowledged_at")
+  staffAcknowledgement      String?   @map("staff_acknowledgement")
+  mdDecision                String?   @map("md_decision")
+  mdDecisionNote            String?   @map("md_decision_note")
+  mdApproverId              String?   @map("md_approver_id")
+  mdApprovedAt              DateTime? @map("md_approved_at")
+  lockedAt                  DateTime? @map("locked_at")
+  lockedById                String?   @map("locked_by_id")
+  createdAt                 DateTime  @default(now()) @map("created_at")
+  updatedAt                 DateTime  @updatedAt @map("updated_at")
+
+  cycle      AppraisalCycle    @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  employee   User              @relation("appraisal_employee", fields: [employeeId], references: [id], onDelete: Cascade)
+  reviewer   User?             @relation("appraisal_reviewer", fields: [managerReviewerId], references: [id])
+  hrReviewer User?             @relation("appraisal_hr_reviewer", fields: [hrReviewById], references: [id])
+  cooActor   User?             @relation("appraisal_coo_actor", fields: [cooActionById], references: [id])
+  meetingBy  User?             @relation("appraisal_meeting_by", fields: [meetingManagerId], references: [id])
+  mdApprover User?             @relation("appraisal_md_approver", fields: [mdApproverId], references: [id])
+  ratings    AppraisalRating[]
+  events     AppraisalEvent[]
+
+  @@unique([cycleId, employeeId])
+  @@index([employeeId])
+  @@index([status])
+  @@map("appraisals")
+}
+
+model AppraisalRating {
+  id              String   @id @default(uuid())
+  appraisalId     String   @map("appraisal_id")
+  kpiDefinitionId String?  @map("kpi_definition_id")
+  kpiName         String   @map("kpi_name")
+  kpiTarget       String   @map("kpi_target")
+  kpiFrequency    String   @map("kpi_frequency")
+  weight          Decimal  @default(0) @db.Decimal(8, 2)
+  sortOrder       Int      @default(0) @map("sort_order")
+  selfRating      Int?     @map("self_rating")
+  selfComment     String?  @map("self_comment")
+  managerRating   Int?     @map("manager_rating")
+  managerComment  String?  @map("manager_comment")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  appraisal Appraisal      @relation(fields: [appraisalId], references: [id], onDelete: Cascade)
+  kpi       KpiDefinition? @relation(fields: [kpiDefinitionId], references: [id], onDelete: SetNull)
+
+  @@index([appraisalId])
+  @@map("appraisal_ratings")
+}
+
+model AppraisalEvent {
+  id          String   @id @default(uuid())
+  appraisalId String   @map("appraisal_id")
+  actorId     String?  @map("actor_id")
+  actorName   String?  @map("actor_name")
+  action      String
+  fromStatus  String?  @map("from_status")
+  toStatus    String?  @map("to_status")
+  note        String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  appraisal Appraisal @relation(fields: [appraisalId], references: [id], onDelete: Cascade)
+
+  @@index([appraisalId])
+  @@map("appraisal_events")
+}
+
+model KpiDefinition {
+  id        String   @id @default(uuid())
+  jobTitle  String   @map("job_title")
+  kpiName   String   @map("kpi_name")
+  target    String
+  frequency String
+  rationale String
+  weight    Decimal  @default(0) @db.Decimal(8, 2)
+  sortOrder Int      @default(0) @map("sort_order")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  ratings AppraisalRating[]
+
+  @@index([jobTitle])
+  @@map("kpi_definitions")
+}
+
+model RatingTier {
+  id         String   @id @default(uuid())
+  label      String   @unique
+  descriptor String   @default("")
+  minScore   Decimal  @map("min_score") @db.Decimal(6, 2)
+  maxScore   Decimal  @map("max_score") @db.Decimal(6, 2)
+  bonusPct   Decimal  @default(0) @map("bonus_pct") @db.Decimal(6, 2)
+  sortOrder  Int      @default(0) @map("sort_order")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@map("rating_tiers")
+}
+
+model RecommendationOption {
+  id           String   @id @default(uuid())
+  code         String   @unique
+  label        String
+  requiresNote Boolean  @default(false) @map("requires_note")
+  active       Boolean  @default(true)
+  sortOrder    Int      @default(0) @map("sort_order")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("recommendation_options")
+}
+
+model AppraisalSetting {
+  key         String   @id
+  value       String
+  description String?
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("appraisal_settings")
 }
 
 // ---------------------------------------------------------------------------

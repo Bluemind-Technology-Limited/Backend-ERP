@@ -17,6 +17,7 @@ export const PERMISSION_MODULES = [
   { key: "inventory", label: "Inventory" },
   { key: "production", label: "Production" },
   { key: "qa", label: "Quality Assurance" },
+  { key: "appraisal", label: "Appraisal" },
   { key: "machines", label: "Machines & Assets" },
   { key: "reports", label: "Reports" },
   { key: "admin", label: "Administration" },
@@ -110,6 +111,14 @@ export const VIEW_MODULES: ViewModuleGroup[] = [
       { id: "qa-weight-check", label: "Weight Check" },
       { id: "qa-lab-tests", label: "Lab Tests" },
       { id: "qa-quantity-approvals", label: "Quantity Approvals" },
+    ],
+  },
+  {
+    id: "appraisal",
+    label: "Appraisal",
+    views: [
+      { id: "appraisal-dashboard", label: "Appraisals" },
+      { id: "appraisal-admin", label: "Appraisal Setup" },
     ],
   },
   {

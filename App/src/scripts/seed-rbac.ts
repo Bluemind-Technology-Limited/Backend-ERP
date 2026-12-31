@@ -258,6 +258,13 @@ const ROLE_SEEDS: Record<string, RoleSeed> = {
   },
 };
 
+/** Seed defaults for the appraisal module per built-in role. */
+const APPRAISAL_MATRIX: Record<string, Matrix> = {
+  SUPER_ADMIN: { create: true, read: true, update: true, delete: true, approve: true },
+  EXECUTIVE_ADMIN: { create: true, read: true, update: true, approve: true },
+  PRODUCTION_MANAGER: { read: true, update: true },
+};
+
 async function main() {
   for (const [roleKey, seed] of Object.entries(ROLE_SEEDS)) {
     // Role record (built-in, cannot be deleted; permissions remain editable).
@@ -273,7 +280,11 @@ async function main() {
     });
 
     // Page (view) visibility — replace with the seed list.
-    const validViews = seed.views.filter((v) => ALL_VIEW_IDS.includes(v));
+    const viewSet = new Set(seed.views);
+    // Every role gets the self-service appraisal dashboard; setup is for admins.
+    viewSet.add("appraisal-dashboard");
+    if (roleKey === "SUPER_ADMIN" || roleKey === "EXECUTIVE_ADMIN") viewSet.add("appraisal-admin");
+    const validViews = [...viewSet].filter((v) => ALL_VIEW_IDS.includes(v));
     await prisma.roleView.deleteMany({ where: { role: roleKey } });
     if (validViews.length) {
       await prisma.roleView.createMany({
@@ -283,7 +294,10 @@ async function main() {
 
     // Module action matrix.
     for (const module of MODULES) {
-      const perms = seed.matrix[module] ?? {};
+      const perms =
+        module === ("appraisal" as (typeof MODULES)[number])
+          ? APPRAISAL_MATRIX[roleKey] ?? { read: true }
+          : seed.matrix[module] ?? {};
       await prisma.rolePermission.upsert({
         where: { role_module: { role: roleKey, module } },
         update: {
