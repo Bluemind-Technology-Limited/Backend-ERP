@@ -1173,6 +1173,169 @@ router.put("/settings", requirePermission("appraisal", "update"), async (req: Re
 });
 
 // ---------------------------------------------------------------------------
+// Departments (selectable options for staff profiles)
+// ---------------------------------------------------------------------------
+
+router.get("/departments", requirePermission("appraisal", "read"), async (_req: Request, res: Response) => {
+  try {
+    const departments = await prisma.appraisalDepartment.findMany({
+      orderBy: { name: "asc" },
+      select: { id: true, name: true, createdAt: true },
+    });
+    res.json({ departments });
+  } catch (error: any) {
+    console.error("GET /appraisal/departments error:", error);
+    res.status(500).json({ error: error?.message || "Failed to load departments" });
+  }
+});
+
+router.post("/departments", requirePermission("appraisal", "create"), async (req: Request, res: Response) => {
+  try {
+    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+    if (!name) return res.status(400).json({ error: "Department name is required" });
+    const existing = await prisma.appraisalDepartment.findFirst({
+      where: { name: { equals: name, mode: "insensitive" } },
+      select: { id: true },
+    });
+    if (existing) return res.status(400).json({ error: `Department "${name}" already exists` });
+    const department = await prisma.appraisalDepartment.create({
+      data: { name },
+      select: { id: true, name: true, createdAt: true },
+    });
+    res.status(201).json({ department });
+  } catch (error: any) {
+    console.error("POST /appraisal/departments error:", error);
+    res.status(500).json({ error: error?.message || "Failed to add department" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Non-user staff (appraisal roster without an ERP login)
+// ---------------------------------------------------------------------------
+
+const NON_USER_SELECT = {
+  id: true,
+  fullName: true,
+  department: true,
+  jobTitle: true,
+  grade: true,
+  monthlySalary: true,
+  isActive: true,
+  createdAt: true,
+  updatedAt: true,
+};
+
+function cleanNonUserBody(body: any) {
+  const fullName = typeof body?.fullName === "string" ? body.fullName.trim() : "";
+  const department =
+    typeof body?.department === "string" && body.department.trim() ? body.department.trim() : null;
+  const jobTitle =
+    typeof body?.jobTitle === "string" && body.jobTitle.trim() ? body.jobTitle.trim() : null;
+  const grade = typeof body?.grade === "string" && body.grade.trim() ? body.grade.trim() : null;
+  const salaryRaw = body?.monthlySalary;
+  const salaryNum = salaryRaw === "" || salaryRaw == null ? null : Number(salaryRaw);
+  const monthlySalary = salaryNum != null && Number.isFinite(salaryNum) && salaryNum >= 0 ? salaryNum : null;
+  const isActive = body?.isActive === undefined ? true : Boolean(body.isActive);
+  return { fullName, department, jobTitle, grade, monthlySalary, isActive };
+}
+
+router.get("/non-users", requirePermission("appraisal", "read"), async (_req: Request, res: Response) => {
+  try {
+    const nonUsers = await prisma.appraisalNonUser.findMany({
+      orderBy: { fullName: "asc" },
+      select: NON_USER_SELECT,
+    });
+    res.json({ nonUsers });
+  } catch (error: any) {
+    console.error("GET /appraisal/non-users error:", error);
+    res.status(500).json({ error: error?.message || "Failed to load non-user staff" });
+  }
+});
+
+router.post("/non-users", requirePermission("appraisal", "create"), async (req: Request, res: Response) => {
+  try {
+    const data = cleanNonUserBody(req.body);
+    if (!data.fullName) return res.status(400).json({ error: "Full name is required" });
+    const nonUser = await prisma.appraisalNonUser.create({ data, select: NON_USER_SELECT });
+    await logActivity({
+      userId: req.user!.id,
+      activityType: "CREATE",
+      module: "appraisal",
+      description: `Appraisal non-user staff added: ${data.fullName}`,
+      entityType: "AppraisalNonUser",
+      entityId: nonUser.id,
+    });
+    res.status(201).json({ nonUser });
+  } catch (error: any) {
+    console.error("POST /appraisal/non-users error:", error);
+    res.status(500).json({ error: error?.message || "Failed to add non-user staff" });
+  }
+});
+
+router.patch("/non-users/:id", requirePermission("appraisal", "update"), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.appraisalNonUser.findUnique({ where: { id }, select: { id: true } });
+    if (!existing) return res.status(404).json({ error: "Non-user staff not found" });
+    const { fullName, department, jobTitle, grade, monthlySalary, isActive } = req.body ?? {};
+    if (fullName !== undefined && !String(fullName).trim()) {
+      return res.status(400).json({ error: "Full name is required" });
+    }
+    const salaryNum = monthlySalary === "" || monthlySalary == null ? null : Number(monthlySalary);
+    const nonUser = await prisma.appraisalNonUser.update({
+      where: { id },
+      data: {
+        ...(fullName !== undefined
+          ? { fullName: typeof fullName === "string" ? fullName.trim() : "" }
+          : {}),
+        ...(department !== undefined
+          ? { department: typeof department === "string" && department.trim() ? department.trim() : null }
+          : {}),
+        ...(jobTitle !== undefined
+          ? { jobTitle: typeof jobTitle === "string" && jobTitle.trim() ? jobTitle.trim() : null }
+          : {}),
+        ...(grade !== undefined
+          ? { grade: typeof grade === "string" && grade.trim() ? grade.trim() : null }
+          : {}),
+        ...(monthlySalary !== undefined
+          ? {
+              monthlySalary:
+                salaryNum != null && Number.isFinite(salaryNum) && salaryNum >= 0 ? salaryNum : null,
+            }
+          : {}),
+        ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+      },
+      select: NON_USER_SELECT,
+    });
+    res.json({ nonUser });
+  } catch (error: any) {
+    console.error("PATCH /appraisal/non-users/:id error:", error);
+    res.status(500).json({ error: error?.message || "Failed to update non-user staff" });
+  }
+});
+
+router.delete("/non-users/:id", requirePermission("appraisal", "delete"), async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.appraisalNonUser.findUnique({ where: { id }, select: { id: true, fullName: true } });
+    if (!existing) return res.status(404).json({ error: "Non-user staff not found" });
+    await prisma.appraisalNonUser.delete({ where: { id } });
+    await logActivity({
+      userId: req.user!.id,
+      activityType: "DELETE",
+      module: "appraisal",
+      description: `Appraisal non-user staff removed: ${existing.fullName}`,
+      entityType: "AppraisalNonUser",
+      entityId: id,
+    });
+    res.json({ ok: true });
+  } catch (error: any) {
+    console.error("DELETE /appraisal/non-users/:id error:", error);
+    res.status(500).json({ error: error?.message || "Failed to delete non-user staff" });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Staff (appraisal profile management — admin/assigned-role only)
 // ---------------------------------------------------------------------------
 

@@ -482,6 +482,32 @@ model AppraisalSetting {
   @@map("appraisal_settings")
 }
 
+/// Staff member tracked for appraisal who does not have an ERP login account.
+model AppraisalNonUser {
+  id            String   @id @default(uuid())
+  fullName      String   @map("full_name")
+  department    String?
+  jobTitle      String?  @map("job_title")
+  grade         String?
+  monthlySalary Decimal? @map("monthly_salary") @db.Decimal(15, 2)
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([department])
+  @@map("appraisal_non_users")
+}
+
+/// Selectable departments for appraisal staff profiles.
+model AppraisalDepartment {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("appraisal_departments")
+}
+
 // ---------------------------------------------------------------------------
 // 2. Master Data
 // ---------------------------------------------------------------------------
